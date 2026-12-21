@@ -1,6 +1,5 @@
 mod args;
 mod doctor;
-mod lazy;
 mod setup;
 mod tray_menu;
 mod update;
@@ -236,7 +235,7 @@ async fn serve_mcp(
         Arc::new(uia),
     ))
     .with_input(Arc::new(winwright_input::SendInputBackend::new()))
-    .with_capture(Arc::new(lazy::LazyCapture::default()))
+    .with_capture(Arc::new(winwright_capture::WgcCapture::lazy()))
     .with_processes(Arc::new(winwright_shell::SystemProcesses::new()))
     .with_files(Arc::new(winwright_files::LocalFiles::new()));
     if let Some(file) = taint_file {
