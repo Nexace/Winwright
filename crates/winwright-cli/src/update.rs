@@ -24,7 +24,7 @@ pub struct Release {
 impl Release {
     /// `v0.3.0`.
     pub fn label(&self) -> String {
-        format!("v{}", self.tag.trim_start_matches('v'))
+        format!("v{}", self.tag.strip_prefix('v').unwrap_or(&self.tag))
     }
 }
 
@@ -56,10 +56,9 @@ fn set_available(release: Option<Release>) -> bool {
 
 /// `/repos/<owner>/<repo>/releases/latest` for a GitHub repository URL.
 fn latest_path(repository: &str) -> Option<String> {
-    let rest = repository
-        .trim_end_matches('/')
-        .trim_end_matches(".git")
-        .strip_prefix("https://github.com/")?;
+    let rest = repository.trim_end_matches('/');
+    let rest = rest.strip_suffix(".git").unwrap_or(rest);
+    let rest = rest.strip_prefix("https://github.com/")?;
     let mut parts = rest.split('/');
     let (owner, repo) = (parts.next()?, parts.next()?);
     (parts.next().is_none() && !owner.is_empty() && !repo.is_empty())
@@ -68,7 +67,9 @@ fn latest_path(repository: &str) -> Option<String> {
 
 /// `v1.2.3` or `1.2.3` as numbers; `None` for anything else, pre-releases included.
 fn version(text: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = text.trim().trim_start_matches('v').split('.');
+    let trimmed = text.trim();
+    let trimmed = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    let mut parts = trimmed.split('.');
     let v = (
         parts.next()?.parse().ok()?,
         parts.next()?.parse().ok()?,
@@ -197,6 +198,10 @@ mod tests {
             latest_path("https://github.com/Nexace/winwright.git/").as_deref(),
             Some("/repos/Nexace/winwright/releases/latest")
         );
+        assert_eq!(
+            latest_path("https://github.com/Nexace/widget").as_deref(),
+            Some("/repos/Nexace/widget/releases/latest")
+        );
         assert!(latest_path(env!("CARGO_PKG_REPOSITORY")).is_some());
         for url in [
             "",
@@ -217,6 +222,7 @@ mod tests {
             "pre-releases are not offered"
         );
         assert!(!newer("latest", "0.2.0"));
+        assert!(!newer("vv9.0.0", "0.2.0"));
         let body = |tag: &str, url: &str| format!(r#"{{"tag_name":"{tag}","html_url":"{url}"}}"#);
         let page = "https://github.com/Nexace/winwright/releases/tag/v0.3.0";
         assert_eq!(

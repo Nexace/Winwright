@@ -487,12 +487,13 @@ fn lead(
 /// Idle shutdown for `winwright mcp`: `WINWRIGHT_IDLE_MINUTES` (default 10, 0 = never), so
 /// nothing keeps running unused. Some apps do not restart a server that quit on its own:
 /// restart the app, or set 0 in its config.
+fn parse_idle_timeout(raw: Option<&str>) -> Option<std::time::Duration> {
+    let minutes = raw.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(10);
+    (minutes > 0).then(|| std::time::Duration::from_secs(minutes.saturating_mul(60)))
+}
+
 fn mcp_idle_timeout() -> Option<std::time::Duration> {
-    let minutes = std::env::var("WINWRIGHT_IDLE_MINUTES")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(10);
-    (minutes > 0).then(|| std::time::Duration::from_secs(minutes * 60))
+    parse_idle_timeout(std::env::var("WINWRIGHT_IDLE_MINUTES").ok().as_deref())
 }
 
 const TRAY_STOP: u32 = 1;
@@ -1107,5 +1108,18 @@ mod tests {
         assert!(!Extras::for_command(&highlight, &config).overlay);
         let shot = command(&["winwright", "screenshot"]);
         assert!(Extras::for_command(&shot, &config).capture);
+    }
+
+    #[test]
+    fn idle_timeout_saturates_instead_of_overflowing() {
+        assert_eq!(parse_idle_timeout(Some("0")), None);
+        assert_eq!(
+            parse_idle_timeout(Some("5")),
+            Some(std::time::Duration::from_secs(300))
+        );
+        assert_eq!(
+            parse_idle_timeout(Some("18446744073709551615")),
+            Some(std::time::Duration::from_secs(u64::MAX))
+        );
     }
 }

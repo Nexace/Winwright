@@ -12,7 +12,7 @@ pub fn process_name(pid: u32) -> Option<String> {
     }
     // SAFETY: OpenProcess has no pointer arguments; the handle is closed below on every path.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let mut buf = [0u16; 1024];
+    let mut buf = vec![0u16; 32_768];
     let mut len = buf.len() as u32;
     // SAFETY: `buf` outlives the call and `len` holds its capacity in u16 units, as required.
     let result = unsafe {

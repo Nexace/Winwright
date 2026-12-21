@@ -51,20 +51,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CB_SETITEMHEIGHT, CBS_DROPDOWNLIST,
-    CBS_HASSTRINGS, CBS_OWNERDRAWFIXED, CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyIcon,
-    DestroyWindow, DispatchMessageW, DrawIconEx, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS,
+    CBS_HASSTRINGS, CBS_OWNERDRAWFIXED, CopyIcon, CreateWindowExW, DI_NORMAL, DefWindowProcW,
+    DestroyIcon, DestroyWindow, DispatchMessageW, DrawIconEx, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS,
     ES_AUTOHSCROLL, GA_ROOT, GCLP_HICON, GCLP_HICONSM, GetAncestor, GetClassLongPtrW,
-    GetClientRect, GetCursorPos, GetMessageW, GetWindowTextW, GetWindowThreadProcessId, HICON,
-    HMENU, ICON_BIG, ICON_SMALL, ICON_SMALL2, IDC_SIZEWE, IDC_WAIT, IsDialogMessageW, KillTimer,
-    LoadCursorW, MINMAXINFO, MSG, MoveWindow, PostMessageW, PostQuitMessage, SM_CXICON,
-    SM_CXSMICON, SMTO_ABORTIFHUNG, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW,
-    SendMessageW, SetCursor, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
-    WM_CTLCOLORLISTBOX, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_GETICON,
-    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEMOVE,
-    WM_NOTIFY, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER,
-    WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
-    WindowFromPoint,
+    GetClientRect, GetCursorPos, GetMessageW, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, HICON, HMENU, ICON_BIG, ICON_SMALL, ICON_SMALL2, IDC_SIZEWE,
+    IDC_WAIT, IsDialogMessageW, KillTimer, LoadCursorW, MINMAXINFO, MSG, MoveWindow, PostMessageW,
+    PostQuitMessage, SM_CXICON, SM_CXSMICON, SMTO_ABORTIFHUNG, SW_SHOW, SWP_NOACTIVATE,
+    SWP_NOZORDER, SendMessageTimeoutW, SendMessageW, SetCursor, SetTimer, SetWindowPos,
+    SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_DESTROY, WM_DPICHANGED,
+    WM_DRAWITEM, WM_ERASEBKGND, WM_GETICON, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MEASUREITEM, WM_MOUSEMOVE, WM_NOTIFY, WM_PAINT, WM_SETCURSOR, WM_SETFONT,
+    WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_TIMER, WS_CHILD, WS_CLIPCHILDREN,
+    WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL, WindowFromPoint,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 use winwright_contracts::action::ElementTarget;
@@ -171,6 +171,15 @@ struct ComboRow {
     icon: Option<HICON>,
 }
 
+impl Drop for ComboRow {
+    fn drop(&mut self) {
+        if let Some(icon) = self.icon.take() {
+            // SAFETY: each row owns its CopyIcon clone.
+            let _ = unsafe { DestroyIcon(icon) };
+        }
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 struct Rects {
     left: RECT,
@@ -241,10 +250,16 @@ fn contains(r: &RECT, x: i32, y: i32) -> bool {
 }
 
 fn window_text(hwnd: HWND) -> String {
-    let mut buf = [0u16; 256];
-    // SAFETY: `buf` outlives the call.
-    let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
-    String::from_utf16_lossy(&buf[..len.max(0) as usize])
+    // SAFETY: queries the text length and copies into a buffer large enough for the NUL byte.
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return String::new();
+        }
+        let mut buf = vec![0u16; len as usize + 1];
+        let copied = GetWindowTextW(hwnd, &mut buf);
+        String::from_utf16_lossy(&buf[..copied.max(0) as usize])
+    }
 }
 
 /// Runs the Inspector window on the calling thread until it is closed.
@@ -289,7 +304,15 @@ pub fn run(engine: Engine) -> WinwrightResult<()> {
     let dpi = unsafe { GetDpiForWindow(main) }.max(96);
     let palette = Palette::system();
     let fonts = Rc::new(Fonts::new(dpi));
-    let c = create_children(hinstance, main, palette, Rc::clone(&fonts))?;
+    let c = match create_children(hinstance, main, palette, Rc::clone(&fonts)) {
+        Ok(c) => c,
+        Err(err) => {
+            details::clear();
+            // SAFETY: destroys the window created above on this thread (and any children).
+            let _ = unsafe { DestroyWindow(main) };
+            return Err(err);
+        }
+    };
     let own_icons = set_window_icons(main, dpi);
     UI.with(|cell| {
         *cell.borrow_mut() = Some(Ui {
@@ -368,6 +391,7 @@ pub fn run(engine: Engine) -> WinwrightResult<()> {
         }
     });
     APP.with(|cell| cell.borrow_mut().take());
+    details::clear();
     Ok(())
 }
 
@@ -375,7 +399,15 @@ fn message_loop(main: HWND) {
     let mut msg = MSG::default();
     // SAFETY: standard message loop on the thread that owns the windows.
     unsafe {
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        loop {
+            let ret = GetMessageW(&mut msg, None, 0, 0).0;
+            if ret == 0 {
+                break;
+            }
+            if ret == -1 {
+                tracing::error!("GetMessageW failed");
+                break;
+            }
             if msg.message == WM_KEYDOWN {
                 // AltGr is Ctrl+Alt: it types characters, it is not a shortcut.
                 let ctrl =
@@ -945,17 +977,24 @@ impl Ui {
             theme::rounded(hdc, band, self.px(4) as f32, p.hover, None);
         }
         // Where the tree puts the text (after indentation and the expand button).
-        let mut text_rect = RECT::default();
-        // SAFETY: TVM_GETITEMRECT reads the item handle from the RECT's first field and
-        // writes the rect back; both live on this stack frame.
-        let (indent, expanded) = unsafe {
-            *(&mut text_rect as *mut RECT as *mut isize) = item.0;
-            SendMessageW(
+        #[repr(C)]
+        union ItemRect {
+            #[allow(dead_code)] // Read by Win32 TVM_GETITEMRECT through the pointer below.
+            item: isize,
+            rect: RECT,
+        }
+        let mut item_rect = ItemRect { item: item.0 };
+        // SAFETY: TVM_GETITEMRECT reads the item handle from the first pointer-sized slot of
+        // the 8-byte-aligned union and writes the RECT back when returning non-zero; both live
+        // on this stack frame.
+        let (got, indent, expanded) = unsafe {
+            let got = SendMessageW(
                 self.c.tree,
                 TVM_GETITEMRECT,
                 Some(WPARAM(1)),
-                Some(LPARAM(&mut text_rect as *mut RECT as isize)),
-            );
+                Some(LPARAM((&raw mut item_rect).cast::<RECT>() as isize)),
+            )
+            .0 != 0;
             let indent = SendMessageW(self.c.tree, TVM_GETINDENT, None, None).0 as i32;
             let st = SendMessageW(
                 self.c.tree,
@@ -964,8 +1003,13 @@ impl Ui {
                 Some(LPARAM(TVIS_EXPANDED.0 as isize)),
             )
             .0 as u32;
-            (indent, st & TVIS_EXPANDED.0 != 0)
+            (got, indent, st & TVIS_EXPANDED.0 != 0)
         };
+        if !got {
+            return;
+        }
+        // SAFETY: TVM_GETITEMRECT returned non-zero and initialized the full RECT field.
+        let text_rect = unsafe { item_rect.rect };
         if row.has_children {
             theme::icon(
                 hdc,
@@ -1083,7 +1127,7 @@ impl Ui {
         let x = r.left + self.px(8);
         let iy = r.top + (r.bottom - r.top - icon) / 2;
         match row.icon {
-            // SAFETY: draws another process's shared icon handle; we never destroy it.
+            // SAFETY: draws our owned CopyIcon clone, destroyed in ComboRow::drop.
             Some(h) => unsafe {
                 let _ = DrawIconEx(d.hDC, x, iy, h, icon, icon, 0, None, DI_NORMAL);
             },
@@ -1166,10 +1210,11 @@ fn busy_cursor() {
     }
 }
 
-/// Small icon of another app's window, if it has one (never blocks on a hung app).
+/// Small icon of another app's window, copied into an icon we own (never blocks on a hung app).
 fn window_icon(hwnd: u64) -> Option<HICON> {
     let h = HWND(hwnd as usize as *mut c_void);
-    // SAFETY: read-only queries with a short timeout; the icon stays owned by that app.
+    // SAFETY: read-only queries with a short timeout; CopyIcon returns an owned handle we
+    // destroy in ComboRow::drop.
     unsafe {
         for kind in [ICON_SMALL2, ICON_SMALL, ICON_BIG] {
             let mut result = 0usize;
@@ -1182,14 +1227,18 @@ fn window_icon(hwnd: u64) -> Option<HICON> {
                 60,
                 Some(&mut result),
             );
-            if result != 0 {
-                return Some(HICON(result as *mut c_void));
+            if result != 0
+                && let Ok(copy) = CopyIcon(HICON(result as *mut c_void))
+            {
+                return Some(copy);
             }
         }
         for index in [GCLP_HICONSM, GCLP_HICON] {
             let v = GetClassLongPtrW(h, index);
-            if v != 0 {
-                return Some(HICON(v as *mut c_void));
+            if v != 0
+                && let Ok(copy) = CopyIcon(HICON(v as *mut c_void))
+            {
+                return Some(copy);
             }
         }
     }
@@ -1256,6 +1305,14 @@ impl App {
 
     fn load_tree(&mut self) {
         let Some(window) = self.current_window().cloned() else {
+            self.nodes.clear();
+            self.loaded = None;
+            self.selected_window = None;
+            self.current = None;
+            self.locator = None;
+            self.fill_tree("");
+            self.sync_actions();
+            details::set_model(Model::Empty, "Nothing selected");
             set_status(
                 Tone::Info,
                 "No window to inspect. Open an app and press Refresh.",
@@ -1814,6 +1871,7 @@ fn on_notify(lparam: LPARAM) -> Option<LRESULT> {
 }
 
 fn on_dpi_changed(hwnd: HWND, dpi: u32, suggested: RECT) {
+    let dpi = dpi.max(96);
     let old_icons = with_ui(|ui| {
         ui.fonts = Rc::new(Fonts::new(dpi));
         std::mem::take(&mut ui.own_icons)
@@ -1982,7 +2040,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             WM_DPICHANGED => {
                 // SAFETY: WM_DPICHANGED's lParam points at the suggested window RECT.
                 let suggested = unsafe { *(lparam.0 as *const RECT) };
-                on_dpi_changed(hwnd, (wparam.0 & 0xFFFF) as u32, suggested);
+                on_dpi_changed(hwnd, ((wparam.0 & 0xFFFF) as u32).max(96), suggested);
                 Some(LRESULT(0))
             }
             WM_SETTINGCHANGE => {

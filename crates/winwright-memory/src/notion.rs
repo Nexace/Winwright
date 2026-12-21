@@ -82,6 +82,17 @@ pub fn page(report: &str) -> (String, String) {
     )
 }
 
+fn parse_page_url(response: &[u8]) -> Result<String, String> {
+    let value: serde_json::Value = serde_json::from_slice(response)
+        .map_err(|e| format!("Notion returned invalid JSON: {e}"))?;
+    value
+        .get("url")
+        .and_then(serde_json::Value::as_str)
+        .filter(|u| !u.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "Notion response did not include a page url".to_owned())
+}
+
 /// Creates the page; returns its URL.
 pub fn create_page(target: &Target, report: &str) -> Result<String, String> {
     let (title, markdown) = page(report);
@@ -103,11 +114,7 @@ pub fn create_page(target: &Target, report: &str) -> Result<String, String> {
         body.as_bytes(),
     )?;
     if (200..300).contains(&status) {
-        let url = serde_json::from_slice::<serde_json::Value>(&response)
-            .ok()
-            .and_then(|v| v.get("url")?.as_str().map(str::to_owned))
-            .unwrap_or_default();
-        return Ok(url);
+        return parse_page_url(&response);
     }
     Err(match status {
         401 => {
@@ -172,5 +179,16 @@ mod tests {
         );
         assert!(body.ends_with("**Summary:** Sunny."));
         assert!(!body.contains("# Weather"));
+    }
+
+    #[test]
+    fn parse_page_url_rejects_bad_json_and_missing_url() {
+        assert_eq!(
+            parse_page_url(br#"{"url":"https://www.notion.so/page"}"#).as_deref(),
+            Ok("https://www.notion.so/page")
+        );
+        assert!(parse_page_url(b"{truncated").is_err());
+        assert!(parse_page_url(br#"{"id":"123"}"#).is_err());
+        assert!(parse_page_url(br#"{"url":""}"#).is_err());
     }
 }

@@ -7,8 +7,8 @@ use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize, SAFEARRAY,
 };
 use windows::Win32::System::Ole::{
-    SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetLBound, SafeArrayGetUBound,
-    SafeArrayUnaccessData,
+    SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElemsize,
+    SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayGetVartype, SafeArrayUnaccessData,
 };
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_I4, VT_R8, VariantClear};
 use winwright_contracts::WinwrightError;
@@ -100,12 +100,14 @@ pub unsafe fn take_i32_safearray(psa: *mut SAFEARRAY) -> Vec<i32> {
     // SafeArrayAccessData/Unaccess and destroy it exactly once.
     unsafe {
         if SafeArrayGetDim(psa) == 1
+            && SafeArrayGetElemsize(psa) as usize == size_of::<i32>()
+            && SafeArrayGetVartype(psa).ok() == Some(VT_I4)
             && let (Ok(lo), Ok(hi)) = (SafeArrayGetLBound(psa, 1), SafeArrayGetUBound(psa, 1))
             && hi >= lo
+            && let Ok(len) = usize::try_from(i64::from(hi) - i64::from(lo) + 1)
         {
             let mut data: *mut c_void = std::ptr::null_mut();
             if SafeArrayAccessData(psa, &mut data).is_ok() && !data.is_null() {
-                let len = (hi - lo + 1) as usize;
                 out.extend_from_slice(std::slice::from_raw_parts(data as *const i32, len));
                 let _ = SafeArrayUnaccessData(psa);
             }

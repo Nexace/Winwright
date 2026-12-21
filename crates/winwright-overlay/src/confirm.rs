@@ -954,7 +954,15 @@ fn run_dialog(
             })
         });
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        loop {
+            let ret = GetMessageW(&mut msg, None, 0, 0).0;
+            if ret == 0 {
+                break;
+            }
+            if ret == -1 {
+                tracing::error!("GetMessageW failed");
+                break;
+            }
             let keyboard = (WM_KEYFIRST..=WM_KEYLAST).contains(&msg.message);
             let input = keyboard || (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&msg.message);
             if keyboard {
@@ -1263,7 +1271,7 @@ unsafe extern "system" fn dialog_proc(
                 Some(LRESULT(0))
             }
             WM_DPICHANGED => {
-                let dpi = (wparam.0 & 0xFFFF) as u32;
+                let dpi = ((wparam.0 & 0xFFFF) as u32).max(96);
                 // SAFETY: WM_DPICHANGED's lParam points at the suggested window RECT.
                 let suggested = unsafe { *(lparam.0 as *const RECT) };
                 let client = with_dialog(|d| {

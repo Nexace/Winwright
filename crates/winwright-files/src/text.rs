@@ -4,6 +4,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use winwright_contracts::backend::OperationContext;
 use winwright_contracts::system::{FileResult, TextMatch, WriteMode};
@@ -105,6 +106,9 @@ pub(crate) fn replace_exact(
     new: &str,
     count: usize,
 ) -> WinwrightResult<String> {
+    if count == 0 {
+        return Err(WinwrightError::invalid("`count` must be at least 1"));
+    }
     if old.is_empty() {
         return Err(WinwrightError::invalid(
             "`old` is empty: give the text to replace",
@@ -133,8 +137,8 @@ pub(crate) fn replace_exact(
     Ok(text.replace(old.as_str(), &new))
 }
 
-/// A text file's resolved path, content, and encoding.
-fn load(file: &Path) -> WinwrightResult<(String, Encoding)> {
+/// A text file's decoded content, encoding, and original raw bytes.
+fn load(file: &Path) -> WinwrightResult<(String, Encoding, Vec<u8>)> {
     let meta = fs::metadata(file).map_err(|e| missing(file, &e))?;
     if meta.is_dir() {
         return Err(WinwrightError::invalid(format!(
@@ -150,9 +154,10 @@ fn load(file: &Path) -> WinwrightResult<(String, Encoding)> {
         )));
     }
     let bytes = fs::read(file).map_err(|e| io_platform("read file", &e))?;
-    decode(&bytes).ok_or_else(|| {
+    let (text, encoding) = decode(&bytes).ok_or_else(|| {
         WinwrightError::invalid(format!("{} is not a text file", display(file).display()))
-    })
+    })?;
+    Ok((text, encoding, bytes))
 }
 
 /// The person is asked before secrets are read or written, judging the path as requested. One
@@ -177,7 +182,7 @@ pub(crate) fn read(path: &Path, offset: i64, length: usize) -> WinwrightResult<F
     }
     let file = resolve_existing(path)?;
     no_hidden_secret(path, &file)?;
-    let (text, _) = load(&file)?;
+    let (text, _, _) = load(&file)?;
     let (text, first_line, total_lines, truncated) = lines(&text, offset, length);
     Ok(FileResult::Text {
         path: display(&file),
@@ -248,10 +253,9 @@ pub(crate) fn edit(
             display(&file).display()
         )));
     }
-    let (text, encoding) = load(&file)?;
+    let (text, encoding, original) = load(&file)?;
     // Text that does not turn back into the same bytes (invalid UTF-8, a legacy code page) would
     // be changed outside the edit too.
-    let original = fs::read(&file).map_err(|e| missing(&file, &e))?;
     if encode(&text, encoding) != original {
         return Err(WinwrightError::invalid(format!(
             "{} is not valid UTF-8 or UTF-16 text; editing it would change other bytes too",
@@ -276,6 +280,8 @@ fn create_new(dest: &Path, bytes: &[u8]) -> WinwrightResult<()> {
         .map_err(|e| io_platform("write file", &e))
 }
 
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Replaces an existing file: the new content is written beside it first, the old file goes
 /// to the Recycle Bin, then the new one takes its name. A failure part-way leaves both
 /// versions findable and says where.
@@ -283,8 +289,9 @@ fn replace(dest: &Path, bytes: &[u8]) -> WinwrightResult<()> {
     let name = dest
         .file_name()
         .ok_or_else(|| WinwrightError::invalid("the file has no name"))?;
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut temp_name = name.to_owned();
-    temp_name.push(format!(".winwright-{}.tmp", std::process::id()));
+    temp_name.push(format!(".winwright-{}-{seq}.tmp", std::process::id()));
     let temp: PathBuf = dest.with_file_name(temp_name);
     create_new(&temp, bytes)?;
     if let Err(err) = recycle_entry(dest) {
@@ -442,6 +449,7 @@ mod tests {
         assert!(err.to_string().contains("occurs 0 times"), "{err}");
         assert_eq!(replace_exact("x x", "x", "y", 2).unwrap(), "y y");
         assert!(replace_exact("abc", "", "y", 1).is_err());
+        assert!(replace_exact("abc", "zzz", "y", 0).is_err());
         // `\n` in the request matches a file that uses `\r\n`, and new lines follow it.
         assert_eq!(
             replace_exact("one\r\ntwo\r\n", "one\ntwo", "1\n2", 1).unwrap(),

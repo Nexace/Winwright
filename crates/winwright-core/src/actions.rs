@@ -171,12 +171,16 @@ impl Expect {
                 .value
                 .as_deref()
                 .is_some_and(|x| x.trim().eq_ignore_ascii_case(v)),
-            Self::ExactValue(v) => p.value.as_deref() == Some(v.as_str()),
+            Self::ExactValue(v) => p
+                .value
+                .as_deref()
+                .is_some_and(|x| line_breaks_as_newlines(x) == line_breaks_as_newlines(v)),
             Self::Typed { before, text } => {
+                let want = line_breaks_as_newlines(text);
                 p.value != *before
                     && p.value
                         .as_deref()
-                        .is_some_and(|v| v.contains(text.as_str()))
+                        .is_some_and(|v| line_breaks_as_newlines(v).contains(want.as_str()))
             }
         }
     }
@@ -311,6 +315,29 @@ fn keystrokes(text: &str) -> Vec<&str> {
 /// `\r\n` and `\r` (how rich edit controls store line breaks) as `\n`.
 fn line_breaks_as_newlines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Checks whether a point hit landed on `target` or one of its descendants. When `runtime_id`
+/// is empty, falls back to matching stable element properties and post-scroll bounds.
+fn hit_matches_target(
+    target: &UiProps,
+    target_bounds: Option<PhysicalRect>,
+    hit: &UiProps,
+    ancestors: &[UiProps],
+) -> bool {
+    if !target.runtime_id.is_empty() {
+        return hit.runtime_id == target.runtime_id
+            || ancestors.iter().any(|a| a.runtime_id == target.runtime_id);
+    }
+    let same = |p: &UiProps| {
+        p.process_id == target.process_id
+            && p.control_type_id == target.control_type_id
+            && p.automation_id == target.automation_id
+            && p.class_name == target.class_name
+            && p.name == target.name
+            && p.bounds == target_bounds
+    };
+    same(hit) || ancestors.iter().any(same)
 }
 
 /// Whether typed `text` arrived in a document that read `before` and now reads `after`: the
@@ -921,6 +948,29 @@ impl Engine {
         if let Some(p) = &pointer {
             self.guard_self(p.beneath.process_id, &p.beneath.label())?;
         }
+        if let Some(r) = &resolved
+            && self.windows.is_more_privileged(r.props.process_id)
+            && !matches!(action, DesktopAction::ReadText { .. })
+        {
+            return Err(WinwrightError::UipiBlocked {
+                target: format!(
+                    "{} in {}",
+                    r.label(),
+                    self.windows.process_name(r.props.process_id)
+                ),
+            });
+        }
+        if let Some(p) = &pointer
+            && self.windows.is_more_privileged(p.beneath.process_id)
+        {
+            return Err(WinwrightError::UipiBlocked {
+                target: format!(
+                    "{} in {}",
+                    p.beneath.label(),
+                    self.windows.process_name(p.beneath.process_id)
+                ),
+            });
+        }
         if resolved.is_none()
             && matches!(
                 action,
@@ -987,29 +1037,6 @@ impl Engine {
         } else {
             ctx
         };
-        if let Some(r) = &resolved
-            && self.windows.is_more_privileged(r.props.process_id)
-            && !matches!(action, DesktopAction::ReadText { .. })
-        {
-            return Err(WinwrightError::UipiBlocked {
-                target: format!(
-                    "{} in {}",
-                    r.label(),
-                    self.windows.process_name(r.props.process_id)
-                ),
-            });
-        }
-        if let Some(p) = &pointer
-            && self.windows.is_more_privileged(p.beneath.process_id)
-        {
-            return Err(WinwrightError::UipiBlocked {
-                target: format!(
-                    "{} in {}",
-                    p.beneath.label(),
-                    self.windows.process_name(p.beneath.process_id)
-                ),
-            });
-        }
         let before_windows = if mutating {
             self.window_set()
         } else {
@@ -1272,10 +1299,7 @@ impl Engine {
             })?;
         // Revalidate: the element at that point must be the target or inside it.
         let hit = self.uia.inspect(InspectTarget::Point(point), ctx).await?;
-        let target_rid = &r.props.runtime_id;
-        let hit_target = !target_rid.is_empty()
-            && (hit.props.runtime_id == *target_rid
-                || hit.ancestors.iter().any(|a| a.runtime_id == *target_rid));
+        let hit_target = hit_matches_target(&r.props, bounds, &hit.props, &hit.ancestors);
         self.release(vec![hit.key]).await;
         if !hit_target {
             return Err(WinwrightError::InputFailed {
@@ -1403,7 +1427,12 @@ impl Engine {
                 step.after = out.props_after;
                 return Ok(step);
             }
-            let shows_wanted = |p: &UiProps| p.value.as_deref() == Some(wanted.as_str());
+            let wanted_norm = line_breaks_as_newlines(&wanted);
+            let shows_wanted = |p: &UiProps| {
+                p.value
+                    .as_deref()
+                    .is_some_and(|v| line_breaks_as_newlines(v) == wanted_norm)
+            };
             let landed = match &out.props_after {
                 Some(after) if shows_wanted(after) => Some(after.clone()),
                 // Some providers report the new value a moment later; retyping it before then
@@ -1865,7 +1894,7 @@ impl Engine {
         amount: u32,
         ctx: &OperationContext,
     ) -> WinwrightResult<Step> {
-        let notches = i32::try_from(amount).unwrap_or(i32::MAX);
+        let notches = amount.clamp(1, 50) as i32;
         let (x, y) = match direction {
             ScrollDirection::Up => (0, -notches),
             ScrollDirection::Down => (0, notches),
@@ -1908,15 +1937,29 @@ impl Engine {
             .uia
             .inspect(InspectTarget::Point(points[0]), ctx)
             .await?;
-        let (reference, window) = self.remember(session, &hit, None).await;
+        if let Err(err) = self.guard_self(hit.props.process_id, &hit.props.label()) {
+            self.release(vec![hit.key]).await;
+            return Err(err);
+        }
         let beneath = match points.get(1) {
             Some(&drop) => {
-                let dropped = self.uia.inspect(InspectTarget::Point(drop), ctx).await?;
+                let dropped = match self.uia.inspect(InspectTarget::Point(drop), ctx).await {
+                    Ok(dropped) => dropped,
+                    Err(err) => {
+                        self.release(vec![hit.key]).await;
+                        return Err(err);
+                    }
+                };
                 self.release(vec![dropped.key]).await;
                 dropped.props
             }
             None => clicked_element(&hit.props, &hit.ancestors).clone(),
         };
+        if let Err(err) = self.guard_self(beneath.process_id, &beneath.label()) {
+            self.release(vec![hit.key]).await;
+            return Err(err);
+        }
+        let (reference, window) = self.remember(session, &hit, None).await;
         let target = Resolved {
             reference,
             key: hit.key,
@@ -2223,10 +2266,10 @@ impl Engine {
                     | ControlRole::RadioButton
             );
             if depth > 0 && item_role {
-                let name = n.props.name.trim();
-                if name.eq_ignore_ascii_case(option.trim()) {
+                let name = n.props.name.trim().to_lowercase();
+                if name == option {
                     exact.push(n);
-                } else if name.to_lowercase().contains(&option.trim().to_lowercase()) {
+                } else if name.contains(option) {
                     partial.push(n);
                 }
             }
@@ -2234,7 +2277,8 @@ impl Engine {
                 walk(c, depth + 1, all, exact, partial, option);
             }
         }
-        walk(&tree.root, 0, &mut all, &mut exact, &mut partial, option);
+        let want = option.trim().to_lowercase();
+        walk(&tree.root, 0, &mut all, &mut exact, &mut partial, &want);
         // The same element can surface twice through provider quirks; count it once.
         let dedupe = |v: &mut Vec<&winwright_contracts::backend::UiNode>| {
             let mut seen = std::collections::HashSet::new();
@@ -2573,5 +2617,47 @@ mod tests {
             "Hello, Ada.Hello, Ada.Hello, Ada.",
             "Hello, Ada."
         ));
+    }
+
+    #[test]
+    fn expect_normalizes_line_breaks_for_exact_and_typed_values() {
+        let p = UiProps {
+            value: Some("line1\r\nline2\rline3".into()),
+            ..UiProps::default()
+        };
+        assert!(Expect::ExactValue("line1\nline2\nline3".into()).met(&p));
+        assert!(
+            Expect::Typed {
+                before: Some("line1".into()),
+                text: "line2\nline3".into(),
+            }
+            .met(&p)
+        );
+    }
+
+    #[test]
+    fn hit_matches_target_supports_empty_runtime_id() {
+        let bounds = Some(PhysicalRect::new(10, 10, 100, 40));
+        let target = UiProps {
+            process_id: 42,
+            control_type_id: 50000,
+            automation_id: "btn".into(),
+            class_name: "Button".into(),
+            name: "OK".into(),
+            bounds,
+            ..UiProps::default()
+        };
+        let other = UiProps {
+            name: "Popup".into(),
+            ..target.clone()
+        };
+        assert!(hit_matches_target(&target, bounds, &target, &[]));
+        assert!(hit_matches_target(
+            &target,
+            bounds,
+            &other,
+            std::slice::from_ref(&target)
+        ));
+        assert!(!hit_matches_target(&target, bounds, &other, &[]));
     }
 }

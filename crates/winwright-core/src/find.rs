@@ -364,27 +364,40 @@ impl Engine {
         };
         let props = node.props.clone();
         let key = node.key;
-        release.retain(|k| *k != key);
-        let replaced = session.state().refs.rebind(
-            entry.number,
-            NewRef {
-                identity: ElementIdentity::from_props(&props, *fp),
+        let (rebound, replaced) = {
+            let mut state = session.state();
+            if state.refs.get(reference).is_ok() {
+                let replaced = state.refs.rebind(
+                    entry.number,
+                    NewRef {
+                        identity: ElementIdentity::from_props(&props, *fp),
+                        key,
+                        bounds: props.bounds,
+                        label: props.label(),
+                        window: Some(window),
+                    },
+                    entry.generation,
+                    Instant::now(),
+                );
+                (true, replaced)
+            } else {
+                (false, None)
+            }
+        };
+        if rebound {
+            release.retain(|k| *k != key);
+            release.extend(replaced);
+            self.release(release).await;
+            tracing::debug!(reference, "re-resolved stale ref");
+            Ok(Resolved {
+                reference: reference.to_owned(),
                 key,
-                bounds: props.bounds,
-                label: props.label(),
+                props,
                 window: Some(window),
-            },
-            entry.generation,
-            Instant::now(),
-        );
-        release.extend(replaced);
-        self.release(release).await;
-        tracing::debug!(reference, "re-resolved stale ref");
-        Ok(Resolved {
-            reference: reference.to_owned(),
-            key,
-            props,
-            window: Some(window),
-        })
+            })
+        } else {
+            self.release(release).await;
+            Err(stale("the ref was evicted while re-resolving"))
+        }
     }
 }

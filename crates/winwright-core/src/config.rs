@@ -36,6 +36,10 @@ pub fn load_config(explicit: Option<&Path>) -> WinwrightResult<Config> {
     Ok(config)
 }
 
+fn parent_dir(path: &Path) -> Option<&Path> {
+    path.parent().filter(|d| !d.as_os_str().is_empty())
+}
+
 /// Writes `edits` (dotted camelCase keys such as `security.audit`) into the config file at
 /// `path`, keeping every other key as it is. Refuses a result Winwright could not load, and
 /// replaces the file in one rename, so a crash never leaves half a file.
@@ -64,10 +68,12 @@ pub fn save_settings(path: &Path, edits: &[(&str, serde_json::Value)]) -> Winwri
     check_values(&config).map_err(fail)?;
     let mut text = serde_json::to_string_pretty(&root).expect("JSON values serialize");
     text.push('\n');
+    static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut temp = path.as_os_str().to_owned();
-    temp.push(".tmp");
+    temp.push(format!(".{}.{seq}.tmp", std::process::id()));
     let temp = PathBuf::from(temp);
-    if let Some(dir) = path.parent() {
+    if let Some(dir) = parent_dir(path) {
         std::fs::create_dir_all(dir).map_err(|e| fail(format!("cannot create the folder: {e}")))?;
     }
     std::fs::write(&temp, text).map_err(|e| fail(format!("cannot write the settings: {e}")))?;
@@ -186,7 +192,13 @@ mod tests {
             cfg.overlay.theme,
             winwright_contracts::config::ThemeChoice::Dark
         );
-        assert!(!dir.join("winwright").join("config.json.tmp").exists());
+        assert!(
+            std::fs::read_dir(dir.join("winwright"))
+                .unwrap()
+                .filter_map(Result::ok)
+                .all(|e| e.path().extension().and_then(|s| s.to_str()) != Some("tmp")),
+            "temporary sibling files are cleaned up"
+        );
         // A value Winwright could not load is refused and the file stays as it was.
         let before = std::fs::read_to_string(&path).unwrap();
         let err =
@@ -233,5 +245,14 @@ mod tests {
             assert!(err.to_string().contains(field), "{json}: {err}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bare_relative_filename_has_no_parent_dir_to_create() {
+        assert_eq!(parent_dir(Path::new("config.json")), None);
+        assert_eq!(
+            parent_dir(Path::new("sub/config.json")),
+            Some(Path::new("sub"))
+        );
     }
 }

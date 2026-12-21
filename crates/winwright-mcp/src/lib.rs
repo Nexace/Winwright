@@ -164,6 +164,15 @@ fn render_file(result: FileResult) -> CallToolResult {
     else {
         return json(&result);
     };
+    if total_lines == 0 {
+        return text(format!("{} (empty)", path.display()));
+    }
+    if first_line >= total_lines {
+        return text(format!(
+            "{} (offset past end of {total_lines} lines)",
+            path.display()
+        ));
+    }
     let more = if truncated {
         "; more lines follow (read again with a larger offset)"
     } else {
@@ -1082,5 +1091,26 @@ mod tests {
             serde_json::from_str(content["text"].as_str().unwrap()).unwrap();
         assert_eq!(payload.error, ErrorCode::Cancelled);
         assert!(payload.hint.is_some());
+    }
+
+    #[test]
+    fn render_file_handles_empty_and_past_eof_offsets() {
+        let render = |first_line: usize, total_lines: usize, lines: &str| {
+            let result = render_file(FileResult::Text {
+                path: std::path::PathBuf::from(r"C:\a.txt"),
+                text: lines.to_owned(),
+                first_line,
+                total_lines,
+                truncated: false,
+            });
+            let content = serde_json::to_value(&result.content[0]).unwrap();
+            content["text"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(render(0, 0, ""), r"C:\a.txt (empty)");
+        assert_eq!(render(2, 2, ""), r"C:\a.txt (offset past end of 2 lines)");
+        assert_eq!(
+            render(0, 2, "one\ntwo"),
+            "C:\\a.txt from line 1 of 2\none\ntwo"
+        );
     }
 }

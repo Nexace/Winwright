@@ -179,6 +179,11 @@ pub(crate) fn plan(request: &LaunchRequest) -> WinwrightResult<Plan> {
         Err(not_found) if is_bare_name(app) => match by_start_menu_name(app)? {
             Some(Named::Link(link)) => {
                 let link = crate::shortcut::read(&link)?;
+                if let Some(dir) = &link.dir
+                    && on_network(dir)
+                {
+                    return Err(remote_executable(dir));
+                }
                 let shown = link.target.display().to_string();
                 let target = classify(&shown, None)?;
                 let mut args = link.args;
@@ -280,7 +285,8 @@ pub(crate) fn classify(app: &str, working_dir: Option<&Path>) -> WinwrightResult
         // `shell:Downloads` names a folder; `shell:::{CLSID}` and `shell:Desktop\x.lnk` can
         // reach anything.
         let rest = &app[scheme.len() + 1..];
-        let plain_folder = rest.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ');
+        let plain_folder =
+            !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ');
         if !ALLOWED_SCHEMES.contains(&lower.as_str()) || (lower == "shell" && !plain_folder) {
             return Err(WinwrightError::ActionBlocked {
                 reason: format!(
@@ -313,7 +319,11 @@ pub(crate) fn classify(app: &str, working_dir: Option<&Path>) -> WinwrightResult
     // Anything after the drive (`C:`) or verbatim-drive (`\\?\C:`) prefix that contains a
     // colon names an alternate data stream.
     let after_prefix = app.strip_prefix(r"\\?\").unwrap_or(app);
-    if after_prefix.get(2..).is_some_and(|rest| rest.contains(':')) {
+    let after_drive = match after_prefix.as_bytes() {
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => &after_prefix[2..],
+        _ => after_prefix,
+    };
+    if after_drive.contains(':') {
         return Err(WinwrightError::invalid(
             "alternate data streams (`file:stream`) cannot be launched",
         ));
@@ -479,22 +489,27 @@ pub(crate) fn requests_elevation(app: &str, args: &[String]) -> bool {
     stem.eq_ignore_ascii_case("runas") || args.iter().any(|arg| runas_token(arg))
 }
 
-/// System32, the Windows directory, then absolute `PATH` entries. The current directory is
-/// deliberately not searched (binary planting).
+/// System32, the Windows directory, then absolute local `PATH` entries. The current directory
+/// and network locations are deliberately not searched (binary planting / SMB credential leaks).
 pub(crate) fn search_executable(name: &str) -> Option<PathBuf> {
-    let file = if Path::new(name).extension().is_some() {
-        name.to_owned()
-    } else {
-        format!("{name}.exe")
-    };
     let mut dirs: Vec<PathBuf> = [system_directory(), windows_directory()]
         .into_iter()
         .flatten()
         .collect();
     if let Some(path) = std::env::var_os("PATH") {
-        dirs.extend(std::env::split_paths(&path).filter(|dir| dir.is_absolute()));
+        dirs.extend(std::env::split_paths(&path));
     }
+    search_executable_in(name, dirs)
+}
+
+fn search_executable_in(name: &str, dirs: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    let file = if Path::new(name).extension().is_some() {
+        name.to_owned()
+    } else {
+        format!("{name}.exe")
+    };
     dirs.into_iter()
+        .filter(|dir| dir.is_absolute() && !on_network(dir))
         .map(|dir| dir.join(&file))
         .find(|candidate| candidate.is_file())
 }
@@ -1031,5 +1046,46 @@ mod tests {
         assert_eq!(quote_arg(r"C:\dir\file.txt"), r"C:\dir\file.txt");
         assert_eq!(quote_arg(""), r#""""#);
         assert_eq!(quote_arg(r"a b\"), r#""a b\\""#);
+    }
+
+    #[test]
+    fn search_executable_skips_network_dirs() {
+        let scratch = Scratch::new("search-exec");
+        let local_exe = scratch.0.join("winwright-local-probe.exe");
+        std::fs::write(&local_exe, b"x").unwrap();
+        let started = std::time::Instant::now();
+        let found = search_executable_in(
+            "winwright-local-probe",
+            [
+                PathBuf::from(r"\\winwright-no-such-host\share\bin"),
+                scratch.0.clone(),
+            ],
+        );
+        assert_eq!(found, Some(local_exe));
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+    }
+
+    #[test]
+    fn ads_check_handles_multibyte_leading_characters() {
+        for app in [
+            "日本語.txt:hidden.exe",
+            "€:stream",
+            "😀dir\\a.txt:hidden.exe",
+        ] {
+            let err = classify(app, None).unwrap_err();
+            assert_eq!(err.code(), ErrorCode::InvalidRequest, "{app}: {err}");
+            assert!(err.to_string().contains("alternate data stream"), "{err}");
+        }
+        // Drive-letter prefixes still pass the ADS check (and fail later if missing).
+        for app in [r"C:\winwright-no-such.txt", r"\\?\C:\winwright-no-such.txt"] {
+            let err = classify(app, None).unwrap_err();
+            assert!(!err.to_string().contains("alternate data stream"), "{err}");
+        }
+    }
+
+    #[test]
+    fn bare_shell_scheme_is_blocked() {
+        let err = classify("shell:", None).unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ActionBlocked, "{err}");
     }
 }

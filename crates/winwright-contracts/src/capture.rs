@@ -123,11 +123,13 @@ impl std::fmt::Debug for CapturedImage {
 impl CapturedImage {
     /// Desktop rectangle the image covers.
     pub fn bounds(&self) -> PhysicalRect {
+        let w = i32::try_from(self.physical_width).unwrap_or(i32::MAX);
+        let h = i32::try_from(self.physical_height).unwrap_or(i32::MAX);
         PhysicalRect::new(
             self.origin.x,
             self.origin.y,
-            self.origin.x + self.physical_width as i32,
-            self.origin.y + self.physical_height as i32,
+            self.origin.x.saturating_add(w),
+            self.origin.y.saturating_add(h),
         )
     }
 
@@ -156,6 +158,26 @@ mod tests {
             Fit::MODEL.size(100_000, 1),
             (1568, 1),
             "never below one pixel"
+        );
+    }
+
+    #[test]
+    fn bounds_saturate_on_overflow() {
+        let img = super::CapturedImage {
+            bytes: Vec::new(),
+            format: super::ImageFormat::Png,
+            width: 1,
+            height: 1,
+            physical_width: u32::MAX,
+            physical_height: u32::MAX,
+            origin: super::PhysicalPoint { x: 100, y: -50 },
+            dpi: 96,
+            timestamp_ms: 0,
+            legend: None,
+        };
+        assert_eq!(
+            img.bounds(),
+            super::PhysicalRect::new(100, -50, i32::MAX, i32::MAX - 50)
         );
     }
 }

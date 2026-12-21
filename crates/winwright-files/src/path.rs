@@ -102,9 +102,15 @@ pub(crate) fn normalize(path: &Path) -> WinwrightResult<PathBuf> {
         Some(Component::Prefix(prefix)) => {
             let unc = match prefix.kind() {
                 Prefix::Disk(_) | Prefix::VerbatimDisk(_) => false,
-                Prefix::UNC(server, _) | Prefix::VerbatimUNC(server, _)
+                Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share)
                     if !matches!(server.to_str(), Some("." | "?")) =>
                 {
+                    if is_local_unc(server, share) {
+                        return Err(WinwrightError::invalid(format!(
+                            "{} uses a loopback or administrative UNC share, which is not allowed",
+                            path.display()
+                        )));
+                    }
                     true
                 }
                 _ => return Err(namespace_path(path)),
@@ -142,6 +148,29 @@ pub(crate) fn normalize(path: &Path) -> WinwrightResult<PathBuf> {
         }
     }
     Ok(out)
+}
+
+fn is_local_unc(server: &OsStr, share: &OsStr) -> bool {
+    let srv = server.to_string_lossy();
+    let srv = srv.trim_end_matches('.');
+    let srv_ip = srv
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(srv)
+        .parse::<std::net::IpAddr>()
+        .ok();
+    let is_loopback = srv.eq_ignore_ascii_case("localhost")
+        || srv.eq_ignore_ascii_case("localhost.localdomain")
+        || srv_ip.is_some_and(|ip| ip.is_loopback() || ip.is_unspecified())
+        || std::env::var_os("COMPUTERNAME")
+            .is_some_and(|me| srv.eq_ignore_ascii_case(&me.to_string_lossy()));
+    let is_admin_share = {
+        let s = share.to_string_lossy();
+        matches!(s.as_bytes(), [d, b'$'] if d.is_ascii_alphabetic())
+            || s.eq_ignore_ascii_case("ADMIN$")
+            || s.eq_ignore_ascii_case("IPC$")
+    };
+    is_loopback || is_admin_share
 }
 
 fn namespace_path(path: &Path) -> WinwrightError {
@@ -185,7 +214,7 @@ pub(crate) fn resolve_stored_entry(path: &Path) -> WinwrightResult<PathBuf> {
 
 /// The name the directory stores for an existing entry, which the caller may have spelled as
 /// its 8.3 short alias. Does not follow a final link. `None` when the entry does not exist.
-fn stored_name(entry: &Path) -> Option<OsString> {
+pub(crate) fn stored_name(entry: &Path) -> Option<OsString> {
     let wide = crate::wide(entry);
     let mut data = WIN32_FIND_DATAW::default();
     // SAFETY: `wide` is NUL-terminated and free of wildcards (`validate_name` refuses `*`, `?`,
@@ -592,6 +621,19 @@ mod tests {
             r"Z:\Users\other\Documents\x",
         ] {
             assert!(protected.check(Path::new(path)).is_ok(), "{path}");
+        }
+    }
+
+    #[test]
+    fn loopback_and_admin_unc_paths_are_rejected() {
+        for path in [
+            r"\\localhost\c$\Windows\System32\drivers\etc\hosts",
+            r"\\127.0.0.1\c$\Windows\System32\drivers\etc\hosts",
+            r"\\[::1]\c$\Windows\System32\drivers\etc\hosts",
+            r"\\server\ADMIN$\System32",
+            r"\\server\IPC$\pipe",
+        ] {
+            invalid(path);
         }
     }
 }

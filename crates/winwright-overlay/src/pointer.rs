@@ -25,9 +25,12 @@ thread_local! {
     static HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) };
 }
 
+/// Low-integrity injected flag for `MSLLHOOKSTRUCT::flags`.
+const LLMHF_LOWER_IL_INJECTED: u32 = 0x0000_0002;
+
 /// The event for one hooked mouse message, or `None` for moves, wheels and injected input.
 pub(crate) fn event(message: u32, info: &MSLLHOOKSTRUCT) -> Option<PointerEvent> {
-    if info.flags & LLMHF_INJECTED != 0 {
+    if info.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) != 0 {
         return None;
     }
     let (button, down) = match message {
@@ -138,7 +141,14 @@ mod tests {
         );
         // Winwright's own clicks (and any other injected input) are not the person's.
         assert_eq!(event(WM_LBUTTONDOWN, &info(LLMHF_INJECTED)), None);
-        assert_eq!(event(WM_LBUTTONDOWN, &info(LLMHF_INJECTED | 2)), None);
+        assert_eq!(event(WM_LBUTTONDOWN, &info(LLMHF_LOWER_IL_INJECTED)), None);
+        assert_eq!(
+            event(
+                WM_LBUTTONDOWN,
+                &info(LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)
+            ),
+            None
+        );
         assert_eq!(event(WM_MOUSEMOVE, &info(0)), None);
         assert_eq!(event(WM_MOUSEWHEEL, &info(0)), None);
     }

@@ -174,7 +174,7 @@ fn contains_phrase(haystack: &[String], phrase: &str) -> bool {
 /// (`btnDelete`), split on camel case.
 pub fn classify_activation(name: &str, automation_id: &str) -> ActionRisk {
     let mut tokens = words(name);
-    tokens.extend(words(&split_camel(automation_id)));
+    tokens.extend(words(&split_camel(&normalize(automation_id))));
     if DESTRUCTIVE
         .iter()
         .chain(SPEND_OR_SECURITY)
@@ -195,7 +195,7 @@ const COMPOSER: &[&str] = &["message", "messages", "reply", "comment", "chat", "
 /// in a message box it sends the message.
 pub fn classify_submit(name: &str, automation_id: &str) -> ActionRisk {
     let mut tokens = words(name);
-    tokens.extend(words(&split_camel(automation_id)));
+    tokens.extend(words(&split_camel(&normalize(automation_id))));
     let risk = classify_activation(name, automation_id);
     if COMPOSER.iter().any(|p| contains_phrase(&tokens, p)) {
         risk.max(ActionRisk::Sensitive)
@@ -206,7 +206,7 @@ pub fn classify_submit(name: &str, automation_id: &str) -> ActionRisk {
 
 /// `btnSaveAs` -> `btn Save As`; an acronym ends before its last capital (`IDDelete` ->
 /// `ID Delete`).
-fn split_camel(id: &str) -> String {
+pub(crate) fn split_camel(id: &str) -> String {
     let chars: Vec<char> = id.chars().collect();
     let mut out = String::with_capacity(id.len() + 8);
     let mut prev_lower = false;
@@ -270,11 +270,17 @@ const SECRET_EXTENSIONS: &[&str] = &[
 /// (keys, password databases, browser and app data), need a person's yes wherever they go.
 pub fn transfer_risk(from: &Path, to: &Path) -> ActionRisk {
     let same_volume = volume(from).is_some_and(|v| volume(to) == Some(v));
-    let depth = from
-        .components()
-        .filter(|c| matches!(c, Component::Normal(_)))
-        .count();
-    if !same_volume || is_secret_path(from) || is_secret_path(to) || depth <= 2 {
+    let mut depth = 0usize;
+    let mut escaped = false;
+    for component in from.components() {
+        match component {
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir if depth > 0 => depth -= 1,
+            Component::ParentDir => escaped = true,
+            _ => {}
+        }
+    }
+    if !same_volume || escaped || is_secret_path(from) || is_secret_path(to) || depth <= 2 {
         ActionRisk::Sensitive
     } else {
         ActionRisk::Normal
@@ -287,7 +293,15 @@ pub fn is_secret_path(path: &Path) -> bool {
     let parts: Vec<String> = path
         .components()
         .filter_map(|c| match c {
-            Component::Normal(part) => Some(part.to_string_lossy().to_lowercase()),
+            Component::Normal(part) => {
+                let s = part.to_string_lossy().to_lowercase();
+                let base = s
+                    .split(':')
+                    .next()
+                    .unwrap_or(&s)
+                    .trim_end_matches(['.', ' ']);
+                Some(base.to_owned())
+            }
             _ => None,
         })
         .collect();
@@ -848,6 +862,48 @@ mod tests {
         assert_eq!(
             classify_activation("", "ID_DELETE"),
             ActionRisk::Destructive
+        );
+    }
+
+    #[test]
+    fn parent_dir_traversal_does_not_bypass_depth_check() {
+        let to = Path::new(r"C:\Users\me\Desktop\x");
+        assert_eq!(
+            transfer_risk(Path::new(r"C:\a\b\..\..\file"), to),
+            ActionRisk::Sensitive
+        );
+        assert_eq!(
+            transfer_risk(Path::new(r"C:\a\..\..\b\c\d"), to),
+            ActionRisk::Sensitive
+        );
+        assert_eq!(
+            transfer_risk(Path::new(r"C:\a\b\c\..\file"), to),
+            ActionRisk::Normal
+        );
+    }
+
+    #[test]
+    fn secret_paths_strip_trailing_dots_spaces_and_ads_suffixes() {
+        for p in [
+            r"C:\Users\me\code\.env ",
+            r"C:\Users\me\.ssh \config",
+            r"C:\Users\me\vault.kdbx.",
+            r"C:\Users\me\.env::$DATA",
+            r"C:\Users\me\vault.kdbx:Zone.Identifier",
+        ] {
+            assert!(is_secret_path(Path::new(p)), "{p}");
+        }
+    }
+
+    #[test]
+    fn invisible_chars_do_not_defeat_camel_case_split() {
+        assert_eq!(
+            classify_activation("", "btn\u{200B}Delete"),
+            ActionRisk::Destructive
+        );
+        assert_eq!(
+            classify_submit("", "chat\u{200B}Input"),
+            ActionRisk::Sensitive
         );
     }
 }

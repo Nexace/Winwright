@@ -54,6 +54,9 @@ impl Policy {
                     "PowerShell execution is disabled (security.allowPowershell)",
                 );
             }
+            _ if action.risk == ActionRisk::Privileged => {
+                return verdict(Deny, "privileged actions are blocked by default");
+            }
             Capability::Shell | Capability::PowerShell => {
                 return verdict(Confirm, "shell execution always needs user confirmation");
             }
@@ -197,5 +200,27 @@ mod tests {
             decide(&p, Capability::Elevated, ActionRisk::Normal),
             PermissionDecision::Deny
         );
+    }
+
+    #[test]
+    fn privileged_risk_is_denied_even_on_gated_capabilities() {
+        let p = Policy::new(SecurityConfig {
+            allow_shell: true,
+            allow_powershell: true,
+            ..Default::default()
+        });
+        for cap in [
+            Capability::FileDelete,
+            Capability::ProcessTerminate,
+            Capability::WatchPerson,
+            Capability::Shell,
+            Capability::PowerShell,
+        ] {
+            assert_eq!(
+                decide(&p, cap, ActionRisk::Privileged),
+                PermissionDecision::Deny,
+                "{cap:?}"
+            );
+        }
     }
 }

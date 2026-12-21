@@ -120,8 +120,15 @@ pub fn check_this_pc(tray: &TrayHost) {
     let spawned = std::thread::Builder::new()
         .name("winwright-check".into())
         .spawn(move || {
+            struct ResetChecking;
+            impl Drop for ResetChecking {
+                fn drop(&mut self) {
+                    CHECKING.store(false, Ordering::SeqCst);
+                }
+            }
+            let reset = ResetChecking;
             let report = run_doctor();
-            CHECKING.store(false, Ordering::SeqCst);
+            drop(reset);
             let file = std::env::temp_dir().join("winwright-check.txt");
             match std::fs::write(&file, report) {
                 Ok(()) => crate::spawn_detached(Command::new("notepad.exe").arg(&file)),

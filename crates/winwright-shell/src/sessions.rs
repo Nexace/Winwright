@@ -32,7 +32,16 @@ pub(crate) const MAX_WAIT: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub(crate) struct Sessions {
     next: AtomicU32,
+    starting: AtomicUsize,
     live: Mutex<HashMap<u32, Arc<Running>>>,
+}
+
+struct StartSlot<'a>(&'a AtomicUsize);
+
+impl Drop for StartSlot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl fmt::Debug for Sessions {
@@ -101,9 +110,13 @@ impl Unread {
         }
     }
 
-    /// The unread text; a character still arriving stays for the next read.
-    fn take(&mut self) -> (String, bool) {
-        let end = self.bytes.len() - incomplete_utf8_tail(&self.bytes);
+    /// The unread text; a character still arriving stays for the next read unless `flush` is set.
+    fn take(&mut self, flush: bool) -> (String, bool) {
+        let end = if flush {
+            self.bytes.len()
+        } else {
+            self.bytes.len() - incomplete_utf8_tail(&self.bytes)
+        };
         let text = String::from_utf8_lossy(&self.bytes[..end]).into_owned();
         self.bytes.drain(..end);
         (text, std::mem::take(&mut self.dropped))
@@ -137,16 +150,18 @@ impl Sessions {
             max_output_bytes: 0,
         };
         let image = resolve_program(&exec)?;
-        {
+        let _slot = {
             let mut table = self.table();
             // Finished sessions whose output was all read make room first.
             table.retain(|_, s| !(s.finished() && lock(&s.unread).bytes.is_empty()));
-            if table.len() >= MAX_SESSIONS {
+            if table.len() + self.starting.load(Ordering::Acquire) >= MAX_SESSIONS {
                 return Err(WinwrightError::invalid(format!(
                     "{MAX_SESSIONS} sessions are open: stop one first"
                 )));
             }
-        }
+            self.starting.fetch_add(1, Ordering::AcqRel);
+            StartSlot(&self.starting)
+        };
         let program = program_label(&request.program);
         let mut command = Command::new(&image);
         command
@@ -162,7 +177,13 @@ impl Sessions {
         }
         let mut child = command.spawn().map_err(|e| spawn_error(&program, &e))?;
         let job = KillOnCloseJob::assign(&child);
-        crate::exec::resume(child.id());
+        if let Err(err) = crate::exec::resume(child.id()) {
+            if let Some(job) = &job {
+                job.terminate();
+            }
+            let _ = child.start_kill();
+            return Err(err);
+        }
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let session = Arc::new(Running {
             id,
@@ -237,7 +258,8 @@ impl Sessions {
                 break;
             }
         }
-        let (output, dropped) = lock(&session.unread).take();
+        let finished = session.finished();
+        let (output, dropped) = lock(&session.unread).take(finished);
         Ok(SessionOutput {
             session: session.info(),
             output,
@@ -297,14 +319,24 @@ mod tests {
         let mut unread = Unread::default();
         unread.push(b"hello ");
         unread.push(&"wörld".as_bytes()[..2]);
-        assert_eq!(unread.take(), ("hello w".to_owned(), false));
+        assert_eq!(unread.take(false), ("hello w".to_owned(), false));
         unread.push(&"wörld".as_bytes()[2..]);
-        assert_eq!(unread.take(), ("örld".to_owned(), false));
+        assert_eq!(unread.take(false), ("örld".to_owned(), false));
         unread.push(&vec![b'a'; MAX_UNREAD_BYTES + 10]);
-        let (text, dropped) = unread.take();
+        let (text, dropped) = unread.take(false);
         assert!(dropped);
         assert_eq!(text.len(), MAX_UNREAD_BYTES);
-        assert_eq!(unread.take(), (String::new(), false));
+        assert_eq!(unread.take(false), (String::new(), false));
+    }
+
+    #[test]
+    fn unread_flushes_trailing_incomplete_bytes_after_eof() {
+        let mut unread = Unread::default();
+        unread.push(b"caf\xe9");
+        assert_eq!(unread.take(false), ("caf".to_owned(), false));
+        assert!(!unread.bytes.is_empty());
+        assert_eq!(unread.take(true), ("\u{FFFD}".to_owned(), false));
+        assert!(unread.bytes.is_empty());
     }
 
     fn start(sessions: &Sessions, program: &str, args: &[&str]) -> SessionInfo {

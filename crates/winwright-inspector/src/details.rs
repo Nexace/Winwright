@@ -104,6 +104,13 @@ pub fn create(
     Ok(hwnd)
 }
 
+/// Clears the thread-local panel reference when tearing down the window.
+pub fn clear() {
+    PANEL.with(|cell| {
+        cell.borrow_mut().take();
+    });
+}
+
 /// Shows `model`; `accessible` is the same content as plain text (the window's name).
 pub fn set_model(model: Model, accessible: &str) {
     let hwnd = with_panel(|p| {

@@ -6,8 +6,8 @@ use std::time::Duration;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Security::{
-    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
-    TOKEN_QUERY, TokenIntegrityLevel,
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsValidSid,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
 };
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
@@ -173,7 +173,7 @@ fn token_integrity(token: HANDLE) -> Option<u32> {
     let mut len = 0u32;
     // SAFETY: size query with a null buffer; failure with ERROR_INSUFFICIENT_BUFFER is expected.
     let _ = unsafe { GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut len) };
-    if len == 0 || len > 4096 {
+    if (len as usize) < size_of::<TOKEN_MANDATORY_LABEL>() || len > 4096 {
         return None;
     }
     // u64 storage keeps the TOKEN_MANDATORY_LABEL pointer field aligned.
@@ -189,17 +189,18 @@ fn token_integrity(token: HANDLE) -> Option<u32> {
         )
     }
     .ok()?;
-    // SAFETY: on success the buffer starts with a TOKEN_MANDATORY_LABEL whose SID pointer
-    // points inside `buf`, which is still alive; the sub-authority index is count - 1.
-    unsafe {
-        let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
-        let sid = label.Label.Sid;
-        let count = *GetSidSubAuthorityCount(sid);
-        if count == 0 {
-            return None;
-        }
-        Some(*GetSidSubAuthority(sid, u32::from(count) - 1))
+    // SAFETY: on success the buffer starts with an initialized, aligned TOKEN_MANDATORY_LABEL
+    // whose SID pointer points inside `buf`, which is still alive.
+    let sid = unsafe { (*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid };
+    // SAFETY: `sid` points into `buf`; IsValidSid only reads it.
+    if !unsafe { IsValidSid(sid) }.as_bool() {
+        return None;
     }
+    // SAFETY: `sid` is valid, so its sub-authority count is readable.
+    let count = unsafe { *GetSidSubAuthorityCount(sid) };
+    let last = u32::from(count.checked_sub(1)?);
+    // SAFETY: `last` is below the SID's sub-authority count.
+    Some(unsafe { *GetSidSubAuthority(sid, last) })
 }
 
 fn process_integrity(pid: u32) -> Option<u32> {

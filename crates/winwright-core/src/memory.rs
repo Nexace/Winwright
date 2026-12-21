@@ -76,6 +76,16 @@ fn tally(tools: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Neutralizes `<memory>` / `</memory>` tags (case- and whitespace-insensitively) so report
+/// text cannot visually or semantically close the `<memory>` data boundary.
+fn escape_memory_tags(body: &str) -> std::borrow::Cow<'_, str> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)<\s*(/?)\s*memory\b[^>]*>").expect("valid memory tag regex")
+    });
+    re.replace_all(body, "[${1}memory]")
+}
+
 /// Runs blocking store work (files, the Notion request) off the async workers.
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> WinwrightResult<T> + Send + 'static,
@@ -103,8 +113,10 @@ impl Engine {
                     "a report needs a title and a summary",
                 ));
             }
-            let tools =
-                std::mem::take(&mut *self.worked.lock().unwrap_or_else(PoisonError::into_inner));
+            let (tools, taken_len) = {
+                let worked = self.worked.lock().unwrap_or_else(PoisonError::into_inner);
+                (worked.clone(), worked.len())
+            };
             let outside = match (self.taint.tracked(), self.taint.is_set()) {
                 (false, _) => OutsideContent::Unknown,
                 (true, true) => OutsideContent::Yes,
@@ -122,6 +134,11 @@ impl Engine {
                 lesson: request.lesson,
             };
             let saved = blocking(move || store.save(&report)).await?;
+            {
+                let mut worked = self.worked.lock().unwrap_or_else(PoisonError::into_inner);
+                let drop_count = taken_len.min(worked.len());
+                worked.drain(..drop_count);
+            }
             if self.config.notifications.task_done && !tools.is_empty() {
                 self.done_notice(&title);
             }
@@ -216,10 +233,7 @@ impl Engine {
                     _ => "",
                 };
                 // A report must not be able to close the block it sits in.
-                let body = r
-                    .body
-                    .replace("</memory>", "[/memory]")
-                    .replace("<memory>", "[memory]");
+                let body = escape_memory_tags(&r.body);
                 text.push_str(&format!("\n[{}]{note}\n{body}\n", r.name));
             }
             text.push_str("</memory>");
@@ -278,5 +292,13 @@ mod tests {
             ]
         );
         assert!(tally(&[]).is_empty());
+    }
+
+    #[test]
+    fn memory_tag_escaping_handles_case_and_attributes() {
+        assert_eq!(
+            escape_memory_tags("a <memory> b </MEMORY> c < /Memory x=\"1\" > d"),
+            "a [memory] b [/memory] c [/memory] d"
+        );
     }
 }

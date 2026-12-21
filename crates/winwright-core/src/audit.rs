@@ -93,7 +93,7 @@ impl AuditLog {
                 other => other?,
             }
         }
-        if let Some(dir) = self.path.parent() {
+        if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
         let mut file = OpenOptions::new()

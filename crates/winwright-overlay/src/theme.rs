@@ -281,7 +281,9 @@ pub fn mix(a: u32, b: u32, t: f32) -> u32 {
 
 /// Device pixels for `v` device-independent pixels at `dpi`.
 pub fn scale(v: i32, dpi: u32) -> i32 {
-    (v * dpi as i32 + 48).div_euclid(96)
+    (i64::from(v) * i64::from(dpi.max(96)) + 48)
+        .div_euclid(96)
+        .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 // ---------------------------------------------------------------------------------------
@@ -366,6 +368,7 @@ pub struct Fonts {
 
 impl Fonts {
     pub fn new(dpi: u32) -> Self {
+        let dpi = dpi.max(96);
         let text = resolve_face(&["Segoe UI Variable Text", "Segoe UI"]);
         let display = resolve_face(&["Segoe UI Variable Display", "Segoe UI"]);
         let mono = resolve_face(&["Cascadia Mono", "Consolas"]);
@@ -1043,5 +1046,7 @@ mod tests {
         assert_eq!(scale(16, 96), 16);
         assert_eq!(scale(16, 120), 20);
         assert_eq!(scale(16, 144), 24);
+        assert_eq!(scale(16, 0), 16);
+        assert_eq!(scale(i32::MAX, 192), i32::MAX);
     }
 }
