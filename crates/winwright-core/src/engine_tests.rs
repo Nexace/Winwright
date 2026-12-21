@@ -96,6 +96,7 @@ struct State {
     inert_toggle: bool,
     /// `props_after` shows the state from before the call (the provider updates a moment later).
     stale_readback: bool,
+    events: Option<tokio::sync::watch::Receiver<u64>>,
 }
 
 struct Fake {
@@ -177,6 +178,7 @@ impl Fake {
                 blind: false,
                 inert_toggle: false,
                 stale_readback: false,
+                events: None,
             }),
             hang: false,
         })
@@ -348,6 +350,13 @@ impl WindowBackend for Fake {
 impl UiAutomationBackend for Fake {
     fn worker_epoch(&self) -> u64 {
         1
+    }
+
+    fn events(&self) -> Option<EventSubscription> {
+        self.s()
+            .events
+            .clone()
+            .map(|rx| EventSubscription::new(rx, || {}))
     }
 
     fn capture_tree<'a>(
@@ -2940,6 +2949,7 @@ async fn one_scroll_step_is_one_wheel_notch() {
 struct FakeMemory {
     saved: Mutex<Vec<winwright_contracts::memory::NewReport>>,
     stored: Vec<winwright_contracts::memory::StoredReport>,
+    fail_next: std::sync::atomic::AtomicBool,
 }
 
 impl winwright_contracts::memory::MemoryStore for FakeMemory {
@@ -2947,6 +2957,12 @@ impl winwright_contracts::memory::MemoryStore for FakeMemory {
         &self,
         report: &winwright_contracts::memory::NewReport,
     ) -> WinwrightResult<winwright_contracts::memory::MemorySaved> {
+        if self
+            .fail_next
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(WinwrightError::invalid("disk full"));
+        }
         self.saved.lock().unwrap().push(report.clone());
         Ok(winwright_contracts::memory::MemorySaved {
             path: "report.md".into(),
@@ -3001,6 +3017,95 @@ async fn a_saved_report_lists_the_tools_that_ran_since_the_last_one() {
     }
     let empty = engine.memory_save(&session, save_request(" "), None).await;
     assert_eq!(empty.unwrap_err().code().as_str(), "INVALID_REQUEST");
+}
+
+#[tokio::test]
+async fn failed_memory_save_keeps_recorded_tools_for_retry() {
+    let fake = Fake::new();
+    let memory = Arc::new(FakeMemory::default());
+    memory
+        .fail_next
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let engine = engine(&fake).with_memory(memory.clone());
+    let session = engine.session(&sid(), "test").unwrap();
+    engine
+        .execute(&session, click(by("Button", "Target")))
+        .await
+        .unwrap();
+    assert!(
+        engine
+            .memory_save(&session, save_request("Try 1"), None)
+            .await
+            .is_err()
+    );
+    engine
+        .memory_save(&session, save_request("Try 2"), None)
+        .await
+        .unwrap();
+    let saved = memory.saved.lock().unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].tools, ["winwright desktop_click"]);
+}
+
+#[tokio::test]
+async fn select_prefers_unicode_case_insensitive_exact_match() {
+    let fake = Fake::new();
+    {
+        let mut s = fake.s();
+        for (rid, name) in [(8, "Café"), (9, "Café Latte")] {
+            s.els.get_mut(&rid).unwrap().name = name.into();
+        }
+    }
+    let engine = engine(&fake);
+    let session = engine.session(&sid(), "test").unwrap();
+    let r = engine
+        .execute(
+            &session,
+            DesktopAction::Select {
+                target: by("ComboBox", "Color:"),
+                option: Some("café".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(r.verified, "{r:?}");
+    assert_eq!(fake.s().els[&COMBO].value.as_deref(), Some("Café"));
+}
+
+#[tokio::test]
+async fn wait_for_enforces_cooldown_under_continuous_events() {
+    let fake = Fake::new();
+    let (tx, rx) = tokio::sync::watch::channel(0u64);
+    fake.s().events = Some(rx);
+    let engine = engine(&fake);
+    let session = engine.session(&sid(), "test").unwrap();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let spam = tokio::spawn(async move {
+        while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+            tx.send_modify(|n| *n = n.wrapping_add(1));
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+    let err = engine
+        .wait_for(
+            &session,
+            wait(serde_json::json!({
+                "state": "exists",
+                "locator": { "role": "Button", "name": "NeverAppears" },
+                "timeoutMs": 200
+            })),
+        )
+        .await
+        .unwrap_err();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = spam.await;
+    assert_eq!(err.code().as_str(), "TIMEOUT");
+    let captures = fake.s().captured_roots.len();
+    assert!(
+        captures <= 10,
+        "continuous events bypassed cooldown: {captures} captures in 200ms"
+    );
 }
 
 #[tokio::test]

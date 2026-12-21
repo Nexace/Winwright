@@ -145,14 +145,19 @@ impl Engine {
             // A check of a big tree (a browser, an IDE) can take longer than the interval: wait at
             // least twice as long as it took, so the app is not scanned without a break.
             let nap = interval.max(took * 2).min(remaining);
+            let min_gap = FIRST_INTERVAL.max(took * 2).min(remaining);
+            let wait_started = tokio::time::Instant::now();
+            let mut sleep_for = None;
             match events_rx.as_mut() {
                 Some(sub) => {
                     tokio::select! {
                         changed = sub.rx.changed() => {
                             if changed.is_ok() {
                                 events += 1;
+                                sleep_for = Some(min_gap);
                             } else {
                                 events_rx = None;
+                                sleep_for = Some(nap);
                             }
                         }
                         () = tokio::time::sleep(nap) => {}
@@ -162,6 +167,15 @@ impl Engine {
                 None => {
                     tokio::select! {
                         () = tokio::time::sleep(nap) => {}
+                        () = ctx.cancel.cancelled() => return Err(WinwrightError::Cancelled),
+                    }
+                }
+            }
+            if let Some(delay) = sleep_for {
+                let left = delay.saturating_sub(wait_started.elapsed());
+                if !left.is_zero() {
+                    tokio::select! {
+                        () = tokio::time::sleep(left) => {}
                         () = ctx.cancel.cancelled() => return Err(WinwrightError::Cancelled),
                     }
                 }

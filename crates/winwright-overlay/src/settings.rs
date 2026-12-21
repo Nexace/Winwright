@@ -162,31 +162,43 @@ fn wait_text(seconds: u64) -> String {
     }
 }
 
-/// The open window, so a second "Settings" click brings it forward instead.
+/// The open window (`0` = none, `-1` = spawning), so a second "Settings" click brings it
+/// forward instead.
 static OPEN: AtomicIsize = AtomicIsize::new(0);
+
+struct OpenGuard;
+
+impl Drop for OpenGuard {
+    fn drop(&mut self) {
+        OPEN.store(0, Ordering::SeqCst);
+    }
+}
 
 /// Opens the Settings window on a thread of its own, or brings the open one to the front.
 pub fn open_settings(initial: Settings, save: SaveSettings) {
-    let open = OPEN.load(Ordering::SeqCst);
-    if open != 0 {
-        let hwnd = HWND(open as *mut _);
-        // SAFETY: plain window calls; a handle that just closed makes them fail harmlessly.
-        unsafe {
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+    if let Err(open) = OPEN.compare_exchange(0, -1, Ordering::SeqCst, Ordering::SeqCst) {
+        if open != -1 {
+            let hwnd = HWND(open as *mut _);
+            // SAFETY: plain window calls; a handle that just closed makes them fail harmlessly.
+            unsafe {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
             }
+            let _ = WindowBackend::focus_window(&Win32Windows, open as usize as u64);
         }
-        let _ = WindowBackend::focus_window(&Win32Windows, open as usize as u64);
         return;
     }
     let spawned = std::thread::Builder::new()
         .name("winwright-settings".into())
         .spawn(move || {
+            let _guard = OpenGuard;
             if let Err(err) = run(initial, Arc::from(save)) {
                 tracing::warn!(%err, "settings window unavailable");
             }
         });
     if let Err(err) = spawned {
+        OPEN.store(0, Ordering::SeqCst);
         tracing::warn!(%err, "cannot start the settings window");
     }
 }
@@ -803,7 +815,15 @@ fn run(settings: Settings, save: SharedSave) -> WinwrightResult<()> {
     let mut msg = MSG::default();
     // SAFETY: a standard message loop for this thread's window.
     unsafe {
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        loop {
+            let ret = GetMessageW(&mut msg, None, 0, 0).0;
+            if ret == 0 {
+                break;
+            }
+            if ret == -1 {
+                tracing::error!("GetMessageW failed");
+                break;
+            }
             let input = (WM_KEYFIRST..=WM_KEYLAST).contains(&msg.message)
                 || (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&msg.message);
             if input {
@@ -818,7 +838,6 @@ fn run(settings: Settings, save: SharedSave) -> WinwrightResult<()> {
             }
         }
     }
-    OPEN.store(0, Ordering::SeqCst);
     if let Some(w) = WINDOW.with(|cell| cell.borrow_mut().take()) {
         for icon in w.icons {
             // SAFETY: our icons; the window that used them is gone.
@@ -997,7 +1016,7 @@ unsafe extern "system" fn window_proc(
             }
             DM_GETDEFID => Some(LRESULT(((DC_HASDEFID as isize) << 16) | ID_SAVE as isize)),
             WM_DPICHANGED => {
-                let dpi = (wparam.0 & 0xFFFF) as u32;
+                let dpi = ((wparam.0 & 0xFFFF) as u32).max(96);
                 // SAFETY: WM_DPICHANGED's lParam points at the suggested window RECT.
                 let suggested = unsafe { *(lparam.0 as *const RECT) };
                 let client = with_window(|w| {
@@ -1029,7 +1048,6 @@ unsafe extern "system" fn window_proc(
                 Some(LRESULT(0))
             }
             WM_DESTROY => {
-                OPEN.store(0, Ordering::SeqCst);
                 // SAFETY: ends this thread's message loop.
                 unsafe { PostQuitMessage(0) };
                 Some(LRESULT(0))

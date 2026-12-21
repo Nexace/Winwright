@@ -3,7 +3,7 @@ use std::fmt;
 use winwright_contracts::backend::UiProps;
 use winwright_contracts::element::{ControlRole, UiPattern};
 
-use crate::classify::normalize;
+use crate::classify::{normalize, split_camel};
 
 pub const REDACTED: &str = "[REDACTED]";
 
@@ -16,11 +16,12 @@ const SENSITIVE_HINTS: &[&str] = &[
     "passphrase",
     "passcode",
     "pin code",
+    "pincode",
     "secret",
     "cvv",
     "cvc",
     "otp",
-    "one-time code",
+    "one time code",
     "security code",
     "api key",
     "apikey",
@@ -33,11 +34,11 @@ pub fn is_sensitive(props: &UiProps) -> bool {
     if props.is_password {
         return true;
     }
-    let lower = |text: &str| normalize(text).to_lowercase();
+    let lower = |text: &str| normalize(text).replace(['_', '-'], " ").to_lowercase();
     let label = props.labeled_by.as_deref().unwrap_or_default();
     let texts = [
         lower(&props.name),
-        lower(&props.automation_id),
+        lower(&split_camel(&normalize(&props.automation_id))),
         lower(label),
         lower(&props.help_text),
     ];
@@ -50,7 +51,7 @@ pub fn is_sensitive(props: &UiProps) -> bool {
     // A bare "PIN" (Windows Hello, banking) is a secret on an input; on a button it is a verb.
     let input = props.role == ControlRole::Edit || props.has_pattern(UiPattern::Value);
     input
-        && [&texts[0], &texts[2]]
+        && texts
             .iter()
             .any(|t| t.split(|c: char| !c.is_alphanumeric()).any(|w| w == "pin"))
 }
@@ -94,7 +95,12 @@ impl Drop for SecretString {
     fn drop(&mut self) {
         // Best-effort wipe of the heap buffer before it is freed.
         // SAFETY: zero bytes are valid UTF-8, and `self.0` is not used after this.
-        unsafe { self.0.as_bytes_mut() }.fill(0);
+        let bytes = unsafe { self.0.as_bytes_mut() };
+        for byte in bytes {
+            // SAFETY: `byte` is a valid, aligned mutable reference into `self.0`.
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -167,5 +173,26 @@ mod tests {
         assert_eq!(format!("{s:?}"), "SecretString([REDACTED])");
         assert_eq!(s.expose(), "hunter2");
         assert_eq!(summarize_text(s.expose(), true), "chars=7 sensitive=true");
+    }
+
+    #[test]
+    fn pin_and_separator_variants_are_sensitive() {
+        let mut by_id = edit("", false, Some("secret"));
+        by_id.automation_id = "api_key".into();
+        assert!(is_sensitive(&by_id));
+
+        assert!(is_sensitive(&edit("Enter pin_code", false, Some("1234"))));
+        assert!(is_sensitive(&edit("Enter pin-code", false, Some("1234"))));
+        assert!(is_sensitive(&edit("Enter pincode", false, Some("1234"))));
+        assert!(is_sensitive(&edit("One time code", false, Some("1234"))));
+        assert!(is_sensitive(&edit("api-key", false, Some("k"))));
+
+        let mut by_help = edit("Code", false, Some("1234"));
+        by_help.help_text = "Enter your PIN".into();
+        assert!(is_sensitive(&by_help));
+
+        let mut by_pin_id = edit("Code", false, Some("1234"));
+        by_pin_id.automation_id = "txtPin".into();
+        assert!(is_sensitive(&by_pin_id));
     }
 }

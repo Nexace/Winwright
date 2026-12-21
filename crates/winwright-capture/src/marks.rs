@@ -42,10 +42,16 @@ fn put(img: &mut Bgra, x: i32, y: i32, rgb: u32) {
     img.pixels[i + 3] = 255;
 }
 
-fn fill(img: &mut Bgra, (x, y, w, h): (i32, i32, i32, i32), rgb: u32) {
-    for yy in y.max(0)..(y + h).min(img.height as i32) {
-        for xx in x.max(0)..(x + w).min(img.width as i32) {
-            put(img, xx, yy, rgb);
+fn fill(img: &mut Bgra, (x, y, w, h): (i64, i64, i64, i64), rgb: u32) {
+    let max_x = i64::from(img.width).min(i64::from(i32::MAX));
+    let max_y = i64::from(img.height).min(i64::from(i32::MAX));
+    let y0 = y.max(0);
+    let y1 = y.saturating_add(h).min(max_y);
+    let x0 = x.max(0);
+    let x1 = x.saturating_add(w).min(max_x);
+    for yy in y0..y1 {
+        for xx in x0..x1 {
+            put(img, xx as i32, yy as i32, rgb);
         }
     }
 }
@@ -53,26 +59,42 @@ fn fill(img: &mut Bgra, (x, y, w, h): (i32, i32, i32, i32), rgb: u32) {
 /// Draws each mark (desktop pixels; the image's top-left is `origin`): an outline in its color
 /// and its number in a tag at the top-left corner, digits `k` image pixels per font pixel.
 pub fn draw(img: &mut Bgra, origin: PhysicalPoint, marks: &[Mark], k: i32) {
+    let k = i64::from(k.max(1));
     let line = (k / 2).max(1);
     for (i, mark) in marks.iter().enumerate() {
         let color = COLORS[i % COLORS.len()];
-        let (x, y) = (mark.rect.left - origin.x, mark.rect.top - origin.y);
-        let (w, h) = (mark.rect.width(), mark.rect.height());
+        let x = i64::from(mark.rect.left) - i64::from(origin.x);
+        let y = i64::from(mark.rect.top) - i64::from(origin.y);
+        let w = i64::from(mark.rect.right) - i64::from(mark.rect.left);
+        let h = i64::from(mark.rect.bottom) - i64::from(mark.rect.top);
         fill(img, (x, y, w, line), color);
-        fill(img, (x, y + h - line, w, line), color);
+        fill(
+            img,
+            (x, y.saturating_add(h).saturating_sub(line), w, line),
+            color,
+        );
         fill(img, (x, y, line, h), color);
-        fill(img, (x + w - line, y, line, h), color);
+        fill(
+            img,
+            (x.saturating_add(w).saturating_sub(line), y, line, h),
+            color,
+        );
         let text = mark.number.to_string();
-        let tag_w = text.len() as i32 * 4 * k + k;
+        let tag_w = text.len() as i64 * 4 * k + k;
         let tag_h = 7 * k;
         fill(img, (x, y, tag_w, tag_h), color);
         for (n, digit) in text.bytes().enumerate() {
             let glyph = DIGITS[usize::from(digit - b'0')];
-            let gx = x + k + n as i32 * 4 * k;
+            let gx = x.saturating_add(k + n as i64 * 4 * k);
             for (row, bits) in glyph.iter().enumerate() {
                 for col in 0..3 {
                     if bits >> (2 - col) & 1 == 1 {
-                        let px = (gx + col * k, y + k + row as i32 * k, k, k);
+                        let px = (
+                            gx.saturating_add(col * k),
+                            y.saturating_add(k + row as i64 * k),
+                            k,
+                            k,
+                        );
                         fill(img, px, WHITE);
                     }
                 }
@@ -117,6 +139,16 @@ mod tests {
             number: 123,
         };
         draw(&mut img, PhysicalPoint { x: 0, y: 0 }, &[mark], 3);
+    }
+
+    #[test]
+    fn extreme_mark_coordinates_do_not_overflow() {
+        let mut img = Bgra::black(10, 10).unwrap();
+        let mark = Mark {
+            rect: PhysicalRect::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX),
+            number: 1,
+        };
+        draw(&mut img, PhysicalPoint { x: 0, y: 0 }, &[mark], 2);
     }
 
     #[test]

@@ -16,6 +16,7 @@ use winwright_contracts::{WinwrightError, WinwrightResult};
 
 /// Runs `f` on a short-lived thread with its own COM apartment.
 fn with_com<T: Send + 'static>(
+    what: &str,
     f: impl FnOnce() -> windows::core::Result<T> + Send + 'static,
 ) -> WinwrightResult<T> {
     std::thread::spawn(move || {
@@ -29,10 +30,8 @@ fn with_com<T: Send + 'static>(
         result
     })
     .join()
-    .map_err(|_| WinwrightError::invalid("the app list could not be read"))?
-    .map_err(|e| {
-        WinwrightError::invalid(format!("the app list could not be read: {}", e.message()))
-    })
+    .map_err(|_| WinwrightError::invalid(what))?
+    .map_err(|e| WinwrightError::invalid(format!("{what}: {}", e.message())))
 }
 
 fn name(item: &IShellItem, kind: SIGDN) -> Option<String> {
@@ -69,7 +68,7 @@ pub(crate) fn packaged_apps() -> WinwrightResult<AppList> {
 }
 
 fn list_packaged_apps() -> WinwrightResult<AppList> {
-    with_com(|| {
+    with_com("the app list could not be read", || {
         // SAFETY: COM calls on interfaces owned by this thread.
         unsafe {
             let folder: IShellItem =
@@ -79,7 +78,7 @@ fn list_packaged_apps() -> WinwrightResult<AppList> {
             loop {
                 let mut batch: [Option<IShellItem>; 32] = std::array::from_fn(|_| None);
                 let mut fetched = 0;
-                let _ = items.Next(&mut batch, Some(&mut fetched));
+                items.Next(&mut batch, Some(&mut fetched))?;
                 if fetched == 0 {
                     break;
                 }
@@ -112,7 +111,7 @@ pub(crate) fn is_app_id(id: &str) -> bool {
 /// Starts (or brings forward) a packaged app as the Start menu does; returns its process id.
 pub(crate) fn activate(app_id: &str) -> WinwrightResult<u32> {
     let id = HSTRING::from(app_id);
-    with_com(move || {
+    with_com("the app could not be started", move || {
         // SAFETY: COM calls on an interface owned by this thread.
         unsafe {
             let manager: IApplicationActivationManager =

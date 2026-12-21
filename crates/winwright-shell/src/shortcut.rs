@@ -149,10 +149,14 @@ pub(crate) fn read(link: &Path) -> WinwrightResult<Shortcut> {
     Ok(Shortcut {
         target: PathBuf::from(target),
         args: split_args(&args),
-        dir: (!dir.is_empty())
-            .then(|| PathBuf::from(dir))
-            .filter(|d| d.is_dir()),
+        dir: safe_working_dir(&dir),
     })
+}
+
+fn safe_working_dir(dir: &str) -> Option<PathBuf> {
+    (!dir.is_empty())
+        .then(|| PathBuf::from(dir))
+        .filter(|d| !crate::launch::on_network(d) && d.is_dir())
 }
 
 #[cfg(test)]
@@ -167,5 +171,12 @@ mod tests {
         );
         assert_eq!(split_args(r#"-a "two words" c"#), ["-a", "two words", "c"]);
         assert!(split_args("  ").is_empty());
+    }
+
+    #[test]
+    fn network_shortcut_working_dir_is_discarded_without_probing() {
+        let started = std::time::Instant::now();
+        assert_eq!(safe_working_dir(r"\\winwright-no-such-host\share"), None);
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
     }
 }

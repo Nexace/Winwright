@@ -50,13 +50,17 @@ fn pattern<T: Interface>(
 ) -> WinwrightResult<T> {
     // SAFETY: live element owned by the worker thread; the returned interface stays on it.
     unsafe { el.GetCurrentPatternAs::<T>(id) }.map_err(|e| {
-        if e.code().0 == hr(UIA_E_ELEMENTNOTAVAILABLE) {
-            action_error(name, target, &e)
-        } else {
+        let code = e.code().0;
+        if code == hr(UIA_E_NOTSUPPORTED)
+            || code == hr(UIA_E_INVALIDOPERATION)
+            || code == windows::Win32::Foundation::E_NOINTERFACE.0
+        {
             WinwrightError::UnsupportedPattern {
                 element: target.to_owned(),
                 pattern: name.to_owned(),
             }
+        } else {
+            action_error(name, target, &e)
         }
     })
 }
@@ -186,7 +190,7 @@ fn read_text(
     unsafe {
         if let Ok(text) = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
             && let Ok(range) = text.DocumentRange()
-            && let Ok(s) = range.GetText(max as i32)
+            && let Ok(s) = range.GetText((max * 2) as i32)
         {
             return Ok((clamp_chars(s.to_string(), max), "TextPattern"));
         }

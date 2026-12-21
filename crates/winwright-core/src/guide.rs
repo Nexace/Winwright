@@ -90,7 +90,10 @@ async fn next_event(
     ctx: &OperationContext,
 ) -> WinwrightResult<Option<PointerEvent>> {
     tokio::select! {
-        event = events.recv() => Ok(event),
+        event = events.recv() => event.map(Some).ok_or_else(|| WinwrightError::BackendUnavailable {
+            backend: "overlay".into(),
+            reason: "the click watcher stopped".into(),
+        }),
         () = ctx.cancel.cancelled() => Err(WinwrightError::Cancelled),
         () = tokio::time::sleep_until(ctx.deadline.into()) => Ok(None),
     }
@@ -259,8 +262,11 @@ impl Engine {
     ) -> WinwrightResult<(PhysicalRect, PhysicalPoint, Resolved)> {
         let center = self.screen_point(&spot.at)?;
         let hit = self.uia.inspect(InspectTarget::Point(center), ctx).await?;
+        if let Err(err) = self.guard_self(hit.props.process_id, &hit.props.label()) {
+            self.release(vec![hit.key]).await;
+            return Err(err);
+        }
         let (reference, window) = self.remember(session, &hit, None).await;
-        self.guard_self(hit.props.process_id, &hit.props.label())?;
         let origin = PhysicalPoint {
             x: center.x - spot.at.x,
             y: center.y - spot.at.y,
@@ -675,6 +681,17 @@ mod tests {
         stopped.cancel.cancel();
         let err = next_press(&mut rx, None, &stopped).await.unwrap_err();
         assert!(matches!(err, WinwrightError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn dead_click_watcher_reports_backend_unavailable() {
+        let (tx, mut rx) = unbounded_channel::<PointerEvent>();
+        drop(tx);
+        let err = next_press(&mut rx, None, &ctx(5_000)).await.unwrap_err();
+        assert!(matches!(
+            err,
+            WinwrightError::BackendUnavailable { backend, .. } if backend == "overlay"
+        ));
     }
 
     #[tokio::test]

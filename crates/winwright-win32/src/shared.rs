@@ -100,29 +100,57 @@ impl Drop for LeaderLock {
 
 /// What some Winwright process is doing right now (an action's summary, never typed text),
 /// for the tray icon of the one that shows it. A small named shared memory block guarded by a
-/// sequence number: a writer makes it odd while it writes, readers retry until it is even.
+/// named mutex so concurrent processes never race and a crashed writer recovers via WAIT_ABANDONED.
 pub struct Activity {
+    lock: HANDLE,
     map: HANDLE,
     view: MEMORY_MAPPED_VIEW_ADDRESS,
 }
 
-// SAFETY: the mapping is shared memory accessed only through atomics and volatile copies.
+// SAFETY: the mapping is guarded by `lock`, which is acquired and released within each call on
+// the calling thread; the handles themselves may be used across threads.
 unsafe impl Send for Activity {}
 // SAFETY: as above.
 unsafe impl Sync for Activity {}
 
 /// UTF-16 units kept; a tray tooltip holds 127.
 const ACTIVITY_UNITS: usize = 120;
-/// seq (u32), length (u32), tick (u64), text.
+/// reserved/seq (u32), length (u32), tick (u64), text.
 const ACTIVITY_SIZE: usize = 16 + ACTIVITY_UNITS * 2;
 /// An activity older than this is over (its process ended mid-action).
 const ACTIVITY_STALE_MS: u64 = 5_000;
+/// How long `current` waits for the mutex before skipping this poll.
+const ACTIVITY_READ_WAIT_MS: u32 = 50;
+
+/// RAII guard for a held Win32 mutex on the current thread.
+struct MutexGuard(HANDLE);
+
+impl Drop for MutexGuard {
+    fn drop(&mut self) {
+        // SAFETY: acquired on this thread right before constructing the guard.
+        let _ = unsafe { ReleaseMutex(self.0) };
+    }
+}
+
+/// Encodes at most `max_units` UTF-16 code units without splitting a surrogate pair.
+fn encode_utf16_bounded(text: &str, max_units: usize) -> Vec<u16> {
+    let mut units = Vec::with_capacity(text.len().min(max_units));
+    for c in text.chars() {
+        if units.len() + c.len_utf16() > max_units {
+            break;
+        }
+        let mut buf = [0u16; 2];
+        units.extend_from_slice(c.encode_utf16(&mut buf));
+    }
+    units
+}
 
 impl Activity {
     pub fn open() -> Option<Self> {
-        // SAFETY: a named, page-file backed mapping, created or opened; mapped right after.
+        // SAFETY: a named mutex and page-file backed mapping, created or opened; mapped right after.
         unsafe {
-            let map = CreateFileMappingW(
+            let lock = CreateMutexW(None, false, w!("Local\\Winwright.Activity.Lock")).ok()?;
+            let Some(map) = CreateFileMappingW(
                 INVALID_HANDLE_VALUE,
                 None,
                 PAGE_READWRITE,
@@ -130,19 +158,24 @@ impl Activity {
                 ACTIVITY_SIZE as u32,
                 w!("Local\\Winwright.Activity"),
             )
-            .ok()?;
+            .ok() else {
+                let _ = CloseHandle(lock);
+                return None;
+            };
             let view = MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, ACTIVITY_SIZE);
             if view.Value.is_null() {
                 let _ = CloseHandle(map);
+                let _ = CloseHandle(lock);
                 return None;
             }
-            Some(Self { map, view })
+            Some(Self { lock, map, view })
         }
     }
 
-    fn seq(&self) -> &std::sync::atomic::AtomicU32 {
-        // SAFETY: the view is page aligned and at least ACTIVITY_SIZE bytes for our lifetime.
-        unsafe { &*(self.view.Value as *const std::sync::atomic::AtomicU32) }
+    fn try_lock(&self, timeout_ms: u32) -> Option<MutexGuard> {
+        // SAFETY: waits on our live mutex handle; WAIT_ABANDONED recovers after a crashed writer.
+        let wait = unsafe { WaitForSingleObject(self.lock, timeout_ms) };
+        (wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED).then_some(MutexGuard(self.lock))
     }
 
     fn base(&self) -> *mut u8 {
@@ -151,18 +184,12 @@ impl Activity {
 
     /// Posts `text` (empty: nothing going on). Skipped when another process is writing.
     pub fn post(&self, text: &str) {
-        use std::sync::atomic::Ordering;
-        let seq = self.seq();
-        let current = seq.load(Ordering::Acquire);
-        if current % 2 == 1
-            || seq
-                .compare_exchange(current, current + 1, Ordering::AcqRel, Ordering::Relaxed)
-                .is_err()
-        {
+        let Some(_guard) = self.try_lock(0) else {
             return;
-        }
-        let units: Vec<u16> = text.encode_utf16().take(ACTIVITY_UNITS).collect();
-        // SAFETY: GetTickCount64 reads a clock; every write stays inside the mapped view.
+        };
+        let units = encode_utf16_bounded(text, ACTIVITY_UNITS);
+        // SAFETY: `self.lock` serializes all access to the mapping; GetTickCount64 reads a clock;
+        // every write stays inside the mapped view.
         unsafe {
             let tick = windows::Win32::System::SystemInformation::GetTickCount64();
             std::ptr::write_volatile(self.base().add(4).cast::<u32>(), units.len() as u32);
@@ -171,46 +198,36 @@ impl Activity {
                 std::ptr::write_volatile(self.base().add(16 + i * 2).cast::<u16>(), *unit);
             }
         }
-        seq.store(current + 2, Ordering::Release);
     }
 
     /// The latest activity if it is recent and not empty.
     pub fn current(&self) -> Option<String> {
-        use std::sync::atomic::Ordering;
-        for _ in 0..8 {
-            let before = self.seq().load(Ordering::Acquire);
-            if before % 2 == 1 {
-                std::thread::yield_now();
-                continue;
-            }
-            // SAFETY: reads stay inside the mapped view; a torn read is caught by `seq`.
-            let (len, tick, units) = unsafe {
-                let len = (std::ptr::read_volatile(self.base().add(4).cast::<u32>()) as usize)
-                    .min(ACTIVITY_UNITS);
-                let tick = std::ptr::read_volatile(self.base().add(8).cast::<u64>());
-                let units: Vec<u16> = (0..len)
-                    .map(|i| std::ptr::read_volatile(self.base().add(16 + i * 2).cast::<u16>()))
-                    .collect();
-                (len, tick, units)
-            };
-            if self.seq().load(Ordering::Acquire) != before {
-                continue;
-            }
-            // SAFETY: reads a clock.
-            let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
-            return (len > 0 && now.saturating_sub(tick) < ACTIVITY_STALE_MS)
-                .then(|| String::from_utf16_lossy(&units));
-        }
-        None
+        let _guard = self.try_lock(ACTIVITY_READ_WAIT_MS)?;
+        // SAFETY: `self.lock` serializes all access to the mapping; reads stay inside the view.
+        let (len, tick, units) = unsafe {
+            let len = (std::ptr::read_volatile(self.base().add(4).cast::<u32>()) as usize)
+                .min(ACTIVITY_UNITS);
+            let tick = std::ptr::read_volatile(self.base().add(8).cast::<u64>());
+            let units: Vec<u16> = (0..len)
+                .map(|i| std::ptr::read_volatile(self.base().add(16 + i * 2).cast::<u16>()))
+                .collect();
+            (len, tick, units)
+        };
+        drop(_guard);
+        // SAFETY: reads a clock.
+        let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+        (len > 0 && now.saturating_sub(tick) < ACTIVITY_STALE_MS)
+            .then(|| String::from_utf16_lossy(&units))
     }
 }
 
 impl Drop for Activity {
     fn drop(&mut self) {
-        // SAFETY: unmaps and closes our own view and handle once.
+        // SAFETY: unmaps and closes our own view and handles once.
         unsafe {
             let _ = UnmapViewOfFile(self.view);
             let _ = CloseHandle(self.map);
+            let _ = CloseHandle(self.lock);
         }
     }
 }
@@ -236,5 +253,14 @@ mod tests {
             "cut to fit a tooltip"
         );
         a.post("");
+    }
+
+    #[test]
+    fn encode_utf16_bounded_never_splits_surrogate_pairs() {
+        let mut s = "a".repeat(ACTIVITY_UNITS - 1);
+        s.push('😀');
+        let units = encode_utf16_bounded(&s, ACTIVITY_UNITS);
+        assert_eq!(units.len(), ACTIVITY_UNITS - 1);
+        assert!(String::from_utf16(&units).is_ok());
     }
 }

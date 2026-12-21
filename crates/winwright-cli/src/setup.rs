@@ -97,17 +97,24 @@ fn codex_section(exe: &str) -> String {
     )
 }
 
+fn codex_header_parts(line: &str) -> Option<Vec<String>> {
+    let line = line.split('#').next().unwrap_or_default().trim();
+    let inner = line.strip_prefix('[').and_then(|l| l.strip_suffix(']'))?;
+    Some(
+        inner
+            .split('.')
+            .map(|p| p.trim().trim_matches('"').trim_matches('\'').to_owned())
+            .collect(),
+    )
+}
+
 /// `[mcp_servers.winwright]`, with any spacing or a trailing comment.
 fn is_codex_header(line: &str) -> bool {
-    let line = line.split('#').next().unwrap_or_default().trim();
-    let Some(inner) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) else {
-        return false;
-    };
-    let parts: Vec<String> = inner
-        .split('.')
-        .map(|p| p.trim().trim_matches('"').trim_matches('\'').to_owned())
-        .collect();
-    parts == ["mcp_servers", "winwright"]
+    codex_header_parts(line).is_some_and(|p| p == ["mcp_servers", "winwright"])
+}
+
+fn is_codex_subtable(line: &str) -> bool {
+    codex_header_parts(line).is_some_and(|p| p.len() >= 3 && p[..2] == ["mcp_servers", "winwright"])
 }
 
 /// Line ranges of the Winwright tables (`[mcp_servers.winwright]` and its sub-tables).
@@ -118,7 +125,7 @@ fn codex_block(text: &str) -> Option<(usize, usize)> {
         .iter()
         .position(|l| {
             let t = l.trim_start();
-            t.starts_with('[') && !t.starts_with("[mcp_servers.winwright.")
+            t.starts_with('[') && !is_codex_subtable(l)
         })
         .map_or(lines.len(), |i| start + 1 + i);
     let offset = |n: usize| lines[..n].iter().map(|l| l.len()).sum::<usize>();
@@ -190,10 +197,8 @@ struct App {
     format: Format,
 }
 
-fn home() -> PathBuf {
-    std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_default()
+fn home() -> Option<PathBuf> {
+    env_dir("USERPROFILE").filter(|p| !p.as_os_str().is_empty())
 }
 
 fn env_dir(name: &str) -> Option<PathBuf> {
@@ -201,7 +206,6 @@ fn env_dir(name: &str) -> Option<PathBuf> {
 }
 
 fn apps() -> Vec<App> {
-    let home = home();
     let mut apps = Vec::new();
     let mut claude_desktop = Vec::new();
     if let Some(appdata) = env_dir("APPDATA") {
@@ -224,34 +228,36 @@ fn apps() -> Vec<App> {
             format: Format::Json(Flavor::McpServers),
         });
     }
-    apps.push(App {
-        name: "Cursor",
-        config: home.join(".cursor").join("mcp.json"),
-        format: Format::Json(Flavor::McpServers),
-    });
-    apps.push(App {
-        name: "Windsurf",
-        config: home
-            .join(".codeium")
-            .join("windsurf")
-            .join("mcp_config.json"),
-        format: Format::Json(Flavor::McpServers),
-    });
-    apps.push(App {
-        name: "Antigravity",
-        config: home.join(".gemini").join("config").join("mcp_config.json"),
-        format: Format::Json(Flavor::McpServers),
-    });
-    apps.push(App {
-        name: "opencode",
-        config: home.join(".config").join("opencode").join("opencode.json"),
-        format: Format::Json(Flavor::Opencode),
-    });
-    apps.push(App {
-        name: "Codex",
-        config: home.join(".codex").join("config.toml"),
-        format: Format::Codex,
-    });
+    if let Some(home) = home() {
+        apps.push(App {
+            name: "Cursor",
+            config: home.join(".cursor").join("mcp.json"),
+            format: Format::Json(Flavor::McpServers),
+        });
+        apps.push(App {
+            name: "Windsurf",
+            config: home
+                .join(".codeium")
+                .join("windsurf")
+                .join("mcp_config.json"),
+            format: Format::Json(Flavor::McpServers),
+        });
+        apps.push(App {
+            name: "Antigravity",
+            config: home.join(".gemini").join("config").join("mcp_config.json"),
+            format: Format::Json(Flavor::McpServers),
+        });
+        apps.push(App {
+            name: "opencode",
+            config: home.join(".config").join("opencode").join("opencode.json"),
+            format: Format::Json(Flavor::Opencode),
+        });
+        apps.push(App {
+            name: "Codex",
+            config: home.join(".codex").join("config.toml"),
+            format: Format::Codex,
+        });
+    }
     apps
 }
 
@@ -290,8 +296,9 @@ fn write_config(path: &Path, text: &str) -> std::io::Result<()> {
 fn install(dry_run: bool) -> Result<PathBuf, WinwrightError> {
     let current = std::env::current_exe()
         .map_err(|e| WinwrightError::invalid(format!("cannot find winwright.exe: {e}")))?;
-    let cargo_bin = home().join(".cargo").join("bin");
-    if current.parent() == Some(cargo_bin.as_path()) {
+    if let Some(cargo_bin) = home().map(|h| h.join(".cargo").join("bin"))
+        && current.parent() == Some(cargo_bin.as_path())
+    {
         return Ok(current);
     }
     let dir = env_dir("LOCALAPPDATA")
@@ -567,9 +574,14 @@ mod tests {
         assert!(edit_codex("", Some(r"C:\it's\winwright.exe")).is_err());
 
         // A header with spacing or a comment is still found and replaced, never duplicated.
-        let commented = "[ mcp_servers.\"winwright\" ] # mine\ncommand = 'old.exe'\n";
+        let commented = "[ mcp_servers.\"winwright\" ] # mine\ncommand = 'old.exe'\n[ mcp_servers.\"winwright\".env ] # extra\nY = '2'\n[mcp_servers.other]\ncommand = 'x'\n";
         let fixed = written(edit_codex(commented, Some(EXE)));
         assert_eq!(fixed.matches("winwright]").count(), 1, "{fixed}");
+        assert!(!fixed.contains("Y = '2'"), "{fixed}");
+        assert!(
+            fixed.ends_with("[mcp_servers.other]\ncommand = 'x'\n"),
+            "{fixed}"
+        );
         // Dotted keys are not parsed: refused rather than doubled.
         let dotted = "mcp_servers.winwright.command = 'old.exe'\n";
         assert!(edit_codex(dotted, Some(EXE)).is_err());

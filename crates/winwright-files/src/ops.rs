@@ -21,7 +21,7 @@ use winwright_contracts::{WinwrightError, WinwrightResult};
 use crate::glob::Glob;
 use crate::path::{
     Protected, display, is_within, key, missing, normalize, resolve_entry, resolve_existing,
-    resolve_stored_entry, validate_name,
+    resolve_stored_entry, stored_name, validate_name,
 };
 use crate::shell::{KNOWN_FOLDER_NAMES, folder_id, known_folder_path, recycle};
 use crate::text;
@@ -198,8 +198,17 @@ fn destination(to: &Path, name: &OsStr) -> WinwrightResult<PathBuf> {
     resolve_entry(&normalized)
 }
 
+/// Resolves the directory's stored name for `dest` when it exists (catching 8.3 aliases),
+/// leaving non-existent entries as written.
+fn stored_or_self(dest: &Path) -> PathBuf {
+    match (dest.parent(), stored_name(dest)) {
+        (Some(parent), Some(stored)) => parent.join(stored),
+        _ => dest.to_path_buf(),
+    }
+}
+
 /// Checks an existing destination before it is replaced.
-fn check_replace(dest: &Path, overwrite: bool, protected: &Protected) -> WinwrightResult<()> {
+fn check_replace(dest: &Path, overwrite: bool) -> WinwrightResult<()> {
     let Ok(existing) = fs::symlink_metadata(dest) else {
         return Ok(());
     };
@@ -212,10 +221,11 @@ fn check_replace(dest: &Path, overwrite: bool, protected: &Protected) -> Winwrig
             display(dest).display()
         )));
     }
-    if is_reparse_point(&existing)
-        && let Ok(target) = fs::canonicalize(dest)
-    {
-        protected.check(&target)?;
+    if is_reparse_point(&existing) {
+        return Err(WinwrightError::invalid(format!(
+            "{} is a link; replace the file it points to instead",
+            display(dest).display()
+        )));
     }
     Ok(())
 }
@@ -270,14 +280,15 @@ fn copy(
         .file_name()
         .ok_or_else(|| WinwrightError::invalid("the source has no file name"))?;
     let dest = destination(to, name)?;
-    protected.check(&dest)?;
-    no_hidden_secrets(from, &source, to, &dest)?;
+    let stored_dest = stored_or_self(&dest);
+    protected.check(&stored_dest)?;
+    no_hidden_secrets(from, &source, to, &stored_dest)?;
     if fs::canonicalize(&dest).is_ok_and(|existing| key(&existing) == key(&source)) {
         return Err(WinwrightError::invalid(
             "source and destination are the same file",
         ));
     }
-    check_replace(&dest, overwrite, protected)?;
+    check_replace(&dest, overwrite)?;
 
     let (source_w, dest_w) = (wide(&source), wide(&dest));
     // SAFETY: both paths are NUL-terminated and outlive the call. With `!overwrite` the copy
@@ -315,8 +326,9 @@ fn move_entry(
         .ok_or_else(|| WinwrightError::invalid("a drive root cannot be moved"))?
         .to_owned();
     let dest = destination(to, &name)?;
-    protected.check(&dest)?;
-    no_hidden_secrets(from, &source, to, &dest)?;
+    let stored_dest = stored_or_self(&dest);
+    protected.check(&stored_dest)?;
+    no_hidden_secrets(from, &source, to, &stored_dest)?;
     let (source_key, dest_key) = (key(&source), key(&dest));
     if source_key == dest_key && source.file_name() == dest.file_name() {
         return Err(WinwrightError::invalid(
@@ -330,7 +342,7 @@ fn move_entry(
     }
     // A case-only change (`a.txt` → `A.txt`) targets the same entry and is not an overwrite.
     if source_key != dest_key {
-        check_replace(&dest, overwrite, protected)?;
+        check_replace(&dest, overwrite)?;
     }
     let flags = if overwrite {
         MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING
@@ -637,5 +649,69 @@ mod tests {
     fn network_paths_have_no_recycle_bin() {
         let err = ensure_recycle_bin(Path::new(r"\\server\share\dir\file.txt")).unwrap_err();
         assert_eq!(err.code(), winwright_contracts::ErrorCode::ActionBlocked);
+    }
+
+    #[test]
+    fn copy_overwrite_refuses_destination_symlink() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            r"..\..\target\winwright-files-symlink-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let dir = fs::canonicalize(&dir).unwrap();
+        let src = dir.join("src.txt");
+        let secret = dir.join(".env");
+        let link = dir.join("link.txt");
+        fs::write(&src, "new").unwrap();
+        fs::write(&secret, "original").unwrap();
+        if let Err(err) = std::os::windows::fs::symlink_file(&secret, &link) {
+            eprintln!("cannot create symlink in this environment ({err}); skipping");
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let result = copy(&src, &link, true, &Protected::default());
+        let target_content = fs::read_to_string(&secret).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let err = result.unwrap_err();
+        assert_eq!(err.code(), winwright_contracts::ErrorCode::InvalidRequest);
+        assert!(err.to_string().contains("link"), "{err}");
+        assert_eq!(target_content, "original");
+    }
+
+    #[test]
+    fn copy_overwrite_blocks_8_3_alias_of_secret_file() {
+        use std::os::windows::ffi::OsStringExt;
+        use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+        use windows::core::PCWSTR;
+
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            r"..\..\target\winwright-files-short-secret-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let dir = fs::canonicalize(&dir).unwrap();
+        let src = dir.join("src.txt");
+        let secret = dir.join("authorized_keys");
+        fs::write(&src, "new").unwrap();
+        fs::write(&secret, "original").unwrap();
+        let wide_secret = wide(&secret);
+        let mut buf = vec![0u16; 1024];
+        // SAFETY: `wide_secret` is NUL-terminated; API writes at most `buf.len()` units.
+        let len =
+            unsafe { GetShortPathNameW(PCWSTR(wide_secret.as_ptr()), Some(&mut buf)) } as usize;
+        let short = (len > 0 && len < buf.len())
+            .then(|| PathBuf::from(OsString::from_wide(&buf[..len])))
+            .filter(|s| s.file_name() != secret.file_name());
+        let Some(short) = short else {
+            eprintln!("8.3 names disabled on this volume; skipping");
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        };
+        let result = copy(&src, &display(&short), true, &Protected::default());
+        let content = fs::read_to_string(&secret).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let err = result.unwrap_err();
+        assert_eq!(err.code(), winwright_contracts::ErrorCode::ActionBlocked);
+        assert_eq!(content, "original");
     }
 }

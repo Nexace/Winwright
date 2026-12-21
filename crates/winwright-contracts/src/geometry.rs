@@ -47,8 +47,8 @@ impl PhysicalRect {
 
     pub const fn center(&self) -> PhysicalPoint {
         PhysicalPoint {
-            x: self.left + self.width() / 2,
-            y: self.top + self.height() / 2,
+            x: ((self.left as i64 + self.right as i64) / 2) as i32,
+            y: ((self.top as i64 + self.bottom as i64) / 2) as i32,
         }
     }
 
@@ -106,5 +106,13 @@ mod tests {
         assert!(r.contains(PhysicalPoint { x: -1920, y: -200 }));
         assert!(!r.contains(PhysicalPoint { x: -1000, y: 0 }));
         assert!(PhysicalRect::new(0, 0, 0, 10).is_empty());
+    }
+
+    #[test]
+    fn center_handles_saturating_span() {
+        let r = PhysicalRect::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX);
+        assert_eq!(r.center(), PhysicalPoint { x: 0, y: 0 });
+        let r2 = PhysicalRect::new(i32::MIN, 0, i32::MAX, 10);
+        assert_eq!(r2.center(), PhysicalPoint { x: 0, y: 5 });
     }
 }

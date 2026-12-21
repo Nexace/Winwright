@@ -108,6 +108,7 @@ impl Typing {
     /// Takes in what has focus now; when the focus left a field that changed, its step.
     fn see(&mut self, focused: Option<Field>) -> Option<RecordedStep> {
         if let (Some(field), Some(now)) = (self.field.as_mut(), focused.as_ref())
+            && !now.id.1.is_empty()
             && field.id == now.id
         {
             field.last = now.last;
@@ -411,5 +412,19 @@ mod tests {
         assert_eq!((idle.as_secs(), max.as_secs()), (600, 600));
         assert!(limits(&req(0, 120)).is_err());
         assert!(limits(&req(15, 0)).is_err());
+    }
+
+    #[test]
+    fn empty_runtime_ids_do_not_collide_between_fields() {
+        let mut t = Typing::default();
+        let make = |name: &str, value: &str| {
+            let mut p = props(name, ControlRole::Edit, 0);
+            p.runtime_id.clear();
+            p.value = Some(value.into());
+            field(&hit(p))
+        };
+        assert_eq!(t.see(make("Field A", "foo")), None);
+        assert_eq!(t.see(make("Field B", "bar")), None);
+        assert_eq!(t.flush(), None);
     }
 }

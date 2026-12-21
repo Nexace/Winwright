@@ -99,19 +99,30 @@ pub fn request(
             std::ptr::null_mut(),
         )
         .map_err(|e| fail("status", e))?;
+        const MAX_RESPONSE: usize = 1 << 20;
         let mut response = Vec::new();
         let mut chunk = [0u8; 8192];
         loop {
+            let to_read = if response.len() >= MAX_RESPONSE {
+                1
+            } else {
+                chunk.len().min(MAX_RESPONSE - response.len())
+            };
             let mut read = 0u32;
             WinHttpReadData(
                 request.0,
                 chunk.as_mut_ptr().cast(),
-                chunk.len() as u32,
+                to_read as u32,
                 &mut read,
             )
             .map_err(|e| fail("read", e))?;
-            if read == 0 || response.len() > 1 << 20 {
+            if read == 0 {
                 break;
+            }
+            if response.len() + read as usize > MAX_RESPONSE {
+                return Err(format!(
+                    "response from {host} exceeded {MAX_RESPONSE} bytes"
+                ));
             }
             response.extend_from_slice(&chunk[..read as usize]);
         }

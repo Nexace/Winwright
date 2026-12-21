@@ -560,7 +560,7 @@ impl Engine {
 
     /// Exactly one window must match; several matches are reported, never guessed between.
     pub fn find_window(&self, selector: &WindowSelector) -> WinwrightResult<WindowInfo> {
-        self.ensure_running()?;
+        self.observe("desktop_windows")?;
         if selector.is_empty() {
             return Err(WinwrightError::invalid("window selector is empty"));
         }

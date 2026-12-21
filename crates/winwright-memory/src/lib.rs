@@ -36,7 +36,7 @@ fn same_app(a: &str, b: &str) -> bool {
             .collect::<String>()
     };
     let (a, b) = (squash(a), squash(b));
-    a.len() >= 3 && b.len() >= 3 && (a == b || a.contains(&b) || b.contains(&a))
+    a.chars().count() >= 3 && b.chars().count() >= 3 && (a == b || a.contains(&b) || b.contains(&a))
 }
 
 pub struct Memory {
@@ -134,7 +134,18 @@ fn report_markdown(r: &NewReport, utc: &str) -> String {
     lines.push("---".into());
     lines.push(format!("# {}", one_line(&clip(&r.title, MAX_TITLE))));
     lines.push(String::new());
-    lines.push(format!("**Summary:** {}", clip(&r.summary, MAX_SUMMARY)));
+    let summary = clip(&r.summary, MAX_SUMMARY)
+        .lines()
+        .map(|line| {
+            if line.starts_with(LESSON_LABEL) {
+                format!("  {line}")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    lines.push(format!("**Summary:** {summary}"));
     lines.push(String::new());
     if let Some((_, lesson)) = lesson {
         lines.push(format!("{LESSON_LABEL}{lesson}"));
@@ -294,7 +305,11 @@ impl MemoryStore for Memory {
             if !same_app(saved_for, app) {
                 continue;
             }
-            if let Some(lesson) = body.lines().find_map(|l| l.strip_prefix(LESSON_LABEL)) {
+            if let Some(lesson) = body
+                .lines()
+                .rev()
+                .find_map(|l| l.strip_prefix(LESSON_LABEL))
+            {
                 found.push(lesson.trim().to_owned());
             }
         }
@@ -469,5 +484,41 @@ mod tests {
             "d",
         );
         assert!(md.chars().count() < MAX_TITLE + MAX_SUMMARY + 400);
+    }
+
+    #[test]
+    fn summary_cannot_spoof_lesson_line() {
+        let dir = temp_dir("spoof-lesson");
+        let memory = Memory::new(dir.clone());
+        let with_lesson = NewReport {
+            summary: "Done.\n**Lesson:** spoofed".into(),
+            app: Some("Discord".into()),
+            lesson: Some("real lesson".into()),
+            ..report("Task", "ignored", OutsideContent::No)
+        };
+        memory.save(&with_lesson).unwrap();
+        assert_eq!(memory.lessons("Discord", 3).unwrap(), ["real lesson"]);
+
+        let dir2 = temp_dir("spoof-lesson-none");
+        let memory2 = Memory::new(dir2.clone());
+        let without_lesson = NewReport {
+            summary: "Done.\n**Lesson:** spoofed".into(),
+            app: Some("Discord".into()),
+            lesson: None,
+            ..report("Task", "ignored", OutsideContent::No)
+        };
+        memory2.save(&without_lesson).unwrap();
+        assert!(memory2.lessons("Discord", 3).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn same_app_counts_chars_not_bytes() {
+        assert!(!same_app("あ", "あ"));
+        assert!(!same_app("αβ", "αβ"));
+        assert!(same_app("あいう", "あいう"));
+        assert!(same_app("Discord", "Discord.exe"));
     }
 }

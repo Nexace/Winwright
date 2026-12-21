@@ -66,15 +66,17 @@ const HANDS_OFF_POLL: Duration = Duration::from_millis(100);
 const OWN_INPUT_SLACK_MS: u32 = 60;
 
 /// Whether the person is using the mouse or keyboard: the last input (`last`, a tick) came
-/// within [`HANDS_OFF_MS`] of `now` and is not Winwright's own injection at tick `ours`.
-/// Ticks wrap every 49.7 days, so differences use wrapping arithmetic.
-fn person_active(now: u32, last: u32, ours: Option<u32>) -> bool {
+/// within [`HANDS_OFF_MS`] of `now` and is not Winwright's own injection bracketed by
+/// `(before, after)`. Ticks wrap every 49.7 days, so differences use wrapping arithmetic.
+fn person_active(now: u32, last: u32, ours: Option<(u32, u32)>) -> bool {
     let recent = now.wrapping_sub(last) < HANDS_OFF_MS;
-    let theirs = ours.is_none_or(|ours| {
-        let after = last.wrapping_sub(ours);
-        // `last` after our injection by more than the slack (and not before it: a huge
-        // wrapped difference means `last` came first, which is the person's).
-        after > OWN_INPUT_SLACK_MS
+    let theirs = ours.is_none_or(|(before, after)| {
+        let window = after
+            .wrapping_sub(before)
+            .saturating_add(OWN_INPUT_SLACK_MS);
+        // `last` outside `[before, after + slack]` means it came before our injection or well
+        // after it, so it belongs to the person.
+        last.wrapping_sub(before) > window
     });
     recent && theirs
 }
@@ -187,8 +189,8 @@ struct HeldState {
     held: HashSet<Held>,
     /// Bumped by `release_all`; sequences started under an older value stop injecting.
     stop_epoch: u64,
-    /// Tick of Winwright's last injection, to tell it from the person's input.
-    last_injected: Option<u32>,
+    /// `(before, after)` ticks around Winwright's last injection, to tell it from the person's input.
+    last_injected: Option<(u32, u32)>,
 }
 
 struct Engine<P> {
@@ -226,15 +228,16 @@ impl<P: Platform> Engine<P> {
         if events.is_empty() {
             return Ok(());
         }
+        let before = self.platform.input_ticks().map(|(now, _)| now);
         let result = self.platform.send(events);
         let inserted = match &result {
             Ok(()) => events.len(),
             Err(shortfall) => shortfall.inserted.min(events.len()),
         };
         if inserted > 0
-            && let Some((now, _)) = self.platform.input_ticks()
+            && let Some((after, _)) = self.platform.input_ticks()
         {
-            state.last_injected = Some(now);
+            state.last_injected = Some((before.unwrap_or(after), after));
         }
         plan::track(&mut state.held, &events[..inserted]);
         if let Some(pressed) = pressed {
@@ -579,20 +582,28 @@ mod tests {
         assert!(person_active(10_000, 9_000, None), "1 s ago");
         assert!(!person_active(10_000, 8_000, None), "2 s ago: idle");
         assert!(
-            !person_active(10_000, 9_520, Some(9_500)),
+            !person_active(10_000, 9_520, Some((9_500, 9_500))),
             "just after our injection: ours"
         );
         assert!(
-            person_active(10_000, 9_900, Some(9_500)),
+            !person_active(10_000, 9_500, Some((9_500, 9_516))),
+            "tick advanced between SendInput stamping dwTime and post-send GetTickCount: ours"
+        );
+        assert!(
+            person_active(10_000, 9_900, Some((9_500, 9_516))),
             "well after our injection: theirs"
         );
         assert!(
-            person_active(10_000, 9_400, Some(9_500)),
+            person_active(10_000, 9_400, Some((9_500, 9_516))),
             "before our injection: theirs"
         );
         assert!(
             person_active(5, u32::MAX - 100, None),
             "across the tick wrap"
+        );
+        assert!(
+            !person_active(10, 0, Some((u32::MAX - 10, 6))),
+            "our injection across the tick wrap"
         );
     }
 

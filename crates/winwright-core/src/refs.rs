@@ -124,7 +124,7 @@ impl RefTable {
         let entry = self.entries.get_mut(&number)?;
         let old_runtime = (entry.identity.process_id, entry.identity.runtime_id.clone());
         let replaced = (entry.key != new.key).then_some(entry.key);
-        if old_runtime.1 != new.identity.runtime_id
+        if (old_runtime.0 != new.identity.process_id || old_runtime.1 != new.identity.runtime_id)
             && self.by_runtime.get(&old_runtime) == Some(&number)
         {
             self.by_runtime.remove(&old_runtime);
@@ -313,6 +313,29 @@ mod tests {
             2,
             "the old runtime id no longer maps to e1"
         );
+    }
+
+    #[test]
+    fn rebind_clears_old_runtime_entry_when_process_id_changes() {
+        let mut t = RefTable::default();
+        let now = Instant::now();
+        let a = put(&mut t, identity(&[7], "target"), key(1), 1, now);
+        let mut moved = identity(&[7], "target");
+        moved.process_id = 99;
+        t.rebind(
+            a.number,
+            NewRef {
+                identity: moved,
+                key: key(2),
+                bounds: None,
+                label: "x".into(),
+                window: Some(9),
+            },
+            2,
+            now,
+        );
+        assert!(!t.by_runtime.contains_key(&(10, vec![7])));
+        assert_eq!(t.by_runtime.get(&(99, vec![7])), Some(&a.number));
     }
 
     #[test]

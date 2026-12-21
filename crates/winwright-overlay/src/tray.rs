@@ -133,9 +133,19 @@ fn base_data(owner: HWND) -> NOTIFYICONDATAW {
 }
 
 fn copy_wide<const N: usize>(dst: &mut [u16; N], s: &str) {
-    let src: Vec<u16> = s.encode_utf16().take(N - 1).collect();
-    dst[..src.len()].copy_from_slice(&src);
-    dst[src.len()] = 0;
+    if N == 0 {
+        return;
+    }
+    let mut len = 0;
+    for ch in s.chars() {
+        let ch_len = ch.len_utf16();
+        if len + ch_len >= N {
+            break;
+        }
+        ch.encode_utf16(&mut dst[len..len + ch_len]);
+        len += ch_len;
+    }
+    dst[len] = 0;
 }
 
 fn shell(message: NOTIFY_ICON_MESSAGE, data: &NOTIFYICONDATAW) -> WinwrightResult<()> {
@@ -766,5 +776,19 @@ mod tests {
             "Winwrig".encode_utf16().collect::<Vec<_>>().as_slice()
         );
         assert_eq!(buf[7], 0, "always NUL-terminated");
+    }
+
+    #[test]
+    fn wide_copies_do_not_split_surrogate_pairs() {
+        let mut buf = [1u16; 6];
+        copy_wide(&mut buf, "abcd😀");
+        assert_eq!(
+            &buf[..4],
+            "abcd".encode_utf16().collect::<Vec<_>>().as_slice()
+        );
+        assert_eq!(buf[4], 0);
+        // Also ensure zero-length buffers do not panic.
+        let mut empty = [0u16; 0];
+        copy_wide(&mut empty, "hello");
     }
 }

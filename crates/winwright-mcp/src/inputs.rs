@@ -306,15 +306,17 @@ pub struct MouseInput {
 impl MouseInput {
     pub fn action(&self) -> Result<DesktopAction> {
         let scale = image_scale(self.scale)?;
-        let point = |x: i32, y: i32| ScreenPoint {
-            x: unscale(x, scale),
-            y: unscale(y, scale),
-            window: self.window.as_ref().map(|title| WindowSelector {
-                title: Some(title.clone()),
-                ..Default::default()
-            }),
+        let point = |x: i32, y: i32| -> Result<ScreenPoint> {
+            Ok(ScreenPoint {
+                x: unscale(x, scale)?,
+                y: unscale(y, scale)?,
+                window: self.window.as_ref().map(|title| WindowSelector {
+                    title: Some(title.clone()),
+                    ..Default::default()
+                }),
+            })
         };
-        let at = point(self.x, self.y);
+        let at = point(self.x, self.y)?;
         let button = mouse_button(self.button);
         Ok(match self.action {
             MouseOp::Move => DesktopAction::MoveMouse { at },
@@ -326,7 +328,7 @@ impl MouseInput {
             MouseOp::Drag => match (self.to_x, self.to_y) {
                 (Some(x), Some(y)) => DesktopAction::Drag {
                     from: at,
-                    to: point(x, y),
+                    to: point(x, y)?,
                     button,
                 },
                 _ => return Err(WinwrightError::invalid("drag needs toX and toY")),
@@ -787,8 +789,14 @@ fn image_scale(scale: Option<f64>) -> Result<f64> {
 }
 
 /// A pixel of a scaled-down image to the physical pixel it shows.
-fn unscale(v: i32, scale: f64) -> i32 {
-    (f64::from(v) / scale).round() as i32
+fn unscale(v: i32, scale: f64) -> Result<i32> {
+    let scaled = (f64::from(v) / scale).round();
+    if !scaled.is_finite() || scaled < f64::from(i32::MIN) || scaled > f64::from(i32::MAX) {
+        return Err(WinwrightError::invalid(format!(
+            "coordinate {v} with scale {scale} is out of range"
+        )));
+    }
+    Ok(scaled as i32)
 }
 
 fn titled(window: &Option<String>) -> Option<WindowSelector> {
@@ -807,19 +815,22 @@ fn spot(
     scale: Option<f64>,
 ) -> Result<ScreenSpot> {
     let scale = image_scale(scale)?;
-    let side = |v: Option<u32>| {
-        v.map_or(DEFAULT_SPOT_SIDE, |v| {
-            u32::try_from(unscale(v.min(i32::MAX as u32) as i32, scale)).unwrap_or(1)
-        })
+    let side = |v: Option<u32>| -> Result<u32> {
+        match v {
+            None => Ok(DEFAULT_SPOT_SIDE),
+            Some(v) => {
+                Ok(u32::try_from(unscale(v.min(i32::MAX as u32) as i32, scale)?).unwrap_or(1))
+            }
+        }
     };
     Ok(ScreenSpot {
         at: ScreenPoint {
-            x: unscale(x, scale),
-            y: unscale(y, scale),
+            x: unscale(x, scale)?,
+            y: unscale(y, scale)?,
             window: titled(window),
         },
-        width: side(width),
-        height: side(height),
+        width: side(width)?,
+        height: side(height)?,
     })
 }
 
@@ -1386,5 +1397,15 @@ mod tests {
         assert!(is_object::<ScreenshotInput>());
         assert!(is_object::<FileInput>());
         assert!(is_object::<WindowInput>());
+    }
+
+    #[test]
+    fn tiny_scale_overflowing_i32_is_rejected() {
+        let m: MouseInput =
+            serde_json::from_str(r#"{"action":"click","x":100,"y":100,"scale":1e-300}"#).unwrap();
+        assert_eq!(
+            m.action().unwrap_err().code(),
+            winwright_contracts::ErrorCode::InvalidRequest
+        );
     }
 }

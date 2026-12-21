@@ -267,6 +267,12 @@ fn on_left_down(hwnd: HWND, at: (i32, i32)) {
     unsafe { SetCapture(hwnd) };
 }
 
+fn is_drag(start: (i32, i32), end: (i32, i32)) -> bool {
+    let dx = i64::from(end.0) - i64::from(start.0);
+    let dy = i64::from(end.1) - i64::from(start.1);
+    dx * dx + dy * dy > i64::from(DRAG_THRESHOLD).pow(2)
+}
+
 fn on_left_up(hwnd: HWND, at: (i32, i32)) {
     // No recorded press: this is the release that follows a double click.
     let Some(start) = canvas().press.take() else {
@@ -274,8 +280,7 @@ fn on_left_up(hwnd: HWND, at: (i32, i32)) {
     };
     // SAFETY: releases the capture taken in `on_left_down`.
     let _ = unsafe { ReleaseCapture() };
-    let moved = (at.0 - start.0).pow(2) + (at.1 - start.1).pow(2);
-    if moved > DRAG_THRESHOLD.pow(2) {
+    if is_drag(start, at) {
         let (from, to) = (hit(hwnd, start), hit(hwnd, at));
         report(hwnd, &format!("dragged {from} to {to}"));
     } else {
@@ -283,32 +288,40 @@ fn on_left_up(hwnd: HWND, at: (i32, i32)) {
     }
 }
 
+fn apply_char(typed: &mut String, high_surrogate: &mut Option<u16>, unit: u16) -> bool {
+    let high = high_surrogate.take();
+    match unit {
+        0x08 => {
+            typed.pop();
+        }
+        0x0D => typed.push('⏎'),
+        0xD800..=0xDBFF => {
+            *high_surrogate = Some(unit);
+            return false;
+        }
+        0xDC00..=0xDFFF => {
+            let pair = high.and_then(|h| char::decode_utf16([h, unit]).next()?.ok());
+            match pair {
+                Some(c) => typed.push(c),
+                None => return false,
+            }
+        }
+        // Other control characters, e.g. the 0x0B that Ctrl+K produces.
+        u if u < 0x20 || u == 0x7F => return false,
+        u => typed.extend(char::from_u32(u32::from(u))),
+    }
+    true
+}
+
 fn on_char(hwnd: HWND, unit: u16) {
     let canvas = canvas();
     let shown = {
         let mut typed = canvas.typed.borrow_mut();
-        match unit {
-            0x08 => {
-                typed.pop();
-            }
-            0x0D => typed.push('⏎'),
-            0xD800..=0xDBFF => {
-                canvas.high_surrogate.set(Some(unit));
-                return;
-            }
-            0xDC00..=0xDFFF => {
-                let pair = canvas
-                    .high_surrogate
-                    .take()
-                    .and_then(|high| char::decode_utf16([high, unit]).next()?.ok());
-                match pair {
-                    Some(c) => typed.push(c),
-                    None => return,
-                }
-            }
-            // Other control characters, e.g. the 0x0B that Ctrl+K produces.
-            u if u < 0x20 || u == 0x7F => return,
-            u => typed.extend(char::from_u32(u32::from(u))),
+        let mut high = canvas.high_surrogate.get();
+        let updated = apply_char(&mut typed, &mut high, unit);
+        canvas.high_surrogate.set(high);
+        if !updated {
+            return;
         }
         let count = typed.chars().count();
         typed
@@ -380,4 +393,26 @@ unsafe extern "system" fn canvas_proc(
         _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
     LRESULT(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drag_distance_does_not_overflow() {
+        assert!(is_drag((-32768, -32768), (32767, 32767)));
+        assert!(!is_drag((0, 0), (DRAG_THRESHOLD, 0)));
+    }
+
+    #[test]
+    fn stale_high_surrogate_is_cleared_by_intervening_char() {
+        let mut typed = String::new();
+        let mut high = None;
+        for unit in [0xD83D, b'a' as u16, 0xDE00] {
+            apply_char(&mut typed, &mut high, unit);
+        }
+        assert_eq!(typed, "a");
+        assert_eq!(high, None);
+    }
 }

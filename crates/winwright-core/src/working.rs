@@ -44,6 +44,11 @@ impl Working {
         overlay: &Arc<dyn OverlayService>,
         bounds: PhysicalRect,
     ) -> Shown {
+        let generation = {
+            let mut state = self.state();
+            state.generation = state.generation.wrapping_add(1);
+            state.generation
+        };
         let id = overlay
             .show(OverlayRequest {
                 // Drawn inside the rect, so it shows on a maximized window too.
@@ -57,8 +62,18 @@ impl Working {
             })
             .ok();
         let mut state = self.state();
-        state.generation = state.generation.wrapping_add(1);
-        let generation = state.generation;
+        if state.generation != generation {
+            // Another show() or hide_now() ran while overlay.show() was in flight.
+            drop(state);
+            if let Some(id) = id {
+                let _ = overlay.clear(Some(id));
+            }
+            return Shown {
+                working: Arc::clone(self),
+                overlay: Arc::clone(overlay),
+                generation,
+            };
+        }
         let old = std::mem::replace(&mut state.shown, id);
         drop(state);
         if let Some(old) = old {
@@ -73,7 +88,11 @@ impl Working {
 
     /// Takes the frame down at once (before a screenshot, so it is not in the picture).
     pub(crate) fn hide_now(&self, overlay: &dyn OverlayService) {
-        let shown = self.state().shown.take();
+        let shown = {
+            let mut state = self.state();
+            state.generation = state.generation.wrapping_add(1);
+            state.shown.take()
+        };
         if let Some(id) = shown {
             let _ = overlay.clear(Some(id));
         }

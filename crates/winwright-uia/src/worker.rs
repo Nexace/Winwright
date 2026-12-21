@@ -25,9 +25,8 @@ use crate::com::{ComApartment, platform};
 use crate::patterns;
 use crate::props::{cache_request, read_props, read_value, skip_children};
 
-/// HRESULTs meaning "the element went away", which are expected mid-walk.
-const UIA_E_ELEMENTNOTAVAILABLE: i32 = 0x8004_0201_u32 as i32;
-const UIA_E_ELEMENTNOTENABLED: i32 = 0x8004_0200_u32 as i32;
+/// HRESULT meaning "the element went away", which is expected mid-walk.
+const UIA_E_ELEMENTNOTAVAILABLE_HR: i32 = UIA_E_ELEMENTNOTAVAILABLE as i32;
 
 const MAX_SLOTS: usize = 50_000;
 const MAX_ANCESTORS: usize = 48;
@@ -269,10 +268,7 @@ fn collect_keys(node: &UiNode, out: &mut Vec<ElementKey>) {
 }
 
 fn is_gone(err: &windows::core::Error) -> bool {
-    matches!(
-        err.code().0,
-        UIA_E_ELEMENTNOTAVAILABLE | UIA_E_ELEMENTNOTENABLED
-    )
+    err.code().0 == UIA_E_ELEMENTNOTAVAILABLE_HR
 }
 
 /// Error for re-caching a stored element: `ELEMENT_STALE` when it went away.

@@ -101,7 +101,10 @@ pub(crate) async fn exec(
     let deadline = (started + Duration::from_millis(request.timeout_ms)).min(ctx.deadline);
     let mut child = command.spawn().map_err(|e| spawn_error(&program, &e))?;
     let job = KillOnCloseJob::assign(&child);
-    resume(child.id());
+    if let Err(err) = resume(child.id()) {
+        kill_tree(&mut child, job.as_ref()).await;
+        return Err(err);
+    }
 
     let stdout = Arc::new(Mutex::new(Capture::new(request.max_output_bytes)));
     let stderr = Arc::new(Mutex::new(Capture::new(request.max_output_bytes)));
@@ -339,29 +342,51 @@ pub(crate) fn incomplete_utf8_tail(bytes: &[u8]) -> usize {
 pub(crate) struct KillOnCloseJob(OwnedHandle);
 
 /// Lets a process created suspended run: resumes the threads it has (just its first one).
-pub(crate) fn resume(pid: Option<u32>) {
-    let Some(pid) = pid else { return };
+/// Fails if no thread could be resumed so callers never leave a suspended child frozen.
+pub(crate) fn resume(pid: Option<u32>) -> WinwrightResult<()> {
+    let pid = pid.ok_or_else(|| WinwrightError::invalid("spawned process has no id"))?;
+    let mut resumed = 0usize;
+    let mut last_err = None;
     // SAFETY: a thread snapshot owned below; each thread handle is closed after use.
     unsafe {
-        let Ok(raw) = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) else {
-            return;
-        };
+        let raw = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)
+            .map_err(|e| platform_error("CreateToolhelp32Snapshot", &e))?;
         let snapshot = OwnedHandle(raw);
         let mut entry = THREADENTRY32 {
             dwSize: size_of::<THREADENTRY32>() as u32,
             ..Default::default()
         };
-        let mut more = Thread32First(snapshot.0, &mut entry).is_ok();
-        while more {
-            if entry.th32OwnerProcessID == pid
-                && let Ok(thread) = OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID)
-            {
-                let thread = OwnedHandle(thread);
-                ResumeThread(thread.0);
+        Thread32First(snapshot.0, &mut entry).map_err(|e| platform_error("Thread32First", &e))?;
+        loop {
+            if entry.th32OwnerProcessID == pid {
+                match OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID) {
+                    Ok(thread) => {
+                        let thread = OwnedHandle(thread);
+                        if ResumeThread(thread.0) != u32::MAX {
+                            resumed += 1;
+                        } else {
+                            last_err = Some(windows::core::Error::from_thread());
+                        }
+                    }
+                    Err(e) => last_err = Some(e),
+                }
             }
-            more = Thread32Next(snapshot.0, &mut entry).is_ok();
+            if Thread32Next(snapshot.0, &mut entry).is_err() {
+                break;
+            }
         }
     }
+    if resumed == 0 {
+        return Err(match last_err {
+            Some(e) => platform_error("ResumeThread", &e),
+            None => WinwrightError::invalid(format!("no thread found to resume for process {pid}")),
+        });
+    }
+    Ok(())
+}
+
+fn platform_error(op: &str, err: &windows::core::Error) -> WinwrightError {
+    crate::platform(op, err)
 }
 
 impl KillOnCloseJob {

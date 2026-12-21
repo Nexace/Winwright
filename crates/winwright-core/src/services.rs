@@ -132,8 +132,26 @@ fn shown_input(text: &str) -> String {
 /// What a file operation needs and how risky it is.
 /// A share (`\\server\share`): touching it hands the server the person's sign-in.
 fn on_share(path: &std::path::Path) -> bool {
+    if let Some(std::path::Component::Prefix(p)) = path.components().next() {
+        return matches!(
+            p.kind(),
+            std::path::Prefix::UNC(..) | std::path::Prefix::VerbatimUNC(..)
+        );
+    }
     let text = path.as_os_str().to_string_lossy();
-    text.starts_with(r"\\") || text.starts_with("//")
+    let bytes = text.as_bytes();
+    if bytes.len() < 2 || !matches!(bytes[0], b'\\' | b'/') || !matches!(bytes[1], b'\\' | b'/') {
+        return false;
+    }
+    // On non-Windows hosts Path::components() does not parse Windows prefixes, so distinguish
+    // extended-length UNC paths (\\?\UNC\...) from local device/drive paths (\\?\C:\..., \\.\...).
+    if bytes.len() >= 4 && matches!(bytes[2], b'?' | b'.') && matches!(bytes[3], b'\\' | b'/') {
+        return bytes[2] == b'?'
+            && bytes.len() >= 8
+            && bytes[4..7].eq_ignore_ascii_case(b"unc")
+            && matches!(bytes[7], b'\\' | b'/');
+    }
+    true
 }
 
 fn file_risk(op: &FileOperation) -> (Capability, ActionRisk) {
@@ -193,8 +211,10 @@ fn file_risk_by_kind(op: &FileOperation) -> (Capability, ActionRisk) {
         {
             (Capability::FileWrite, ActionRisk::Destructive)
         }
-        // Into a secret place (`.ssh\authorized_keys`, `.aws\credentials`): as risky as writing it.
-        FileOperation::Copy { to, .. } | FileOperation::Move { to, .. } if is_secret_path(to) => {
+        // Into or out of a secret place (`.ssh\id_rsa`, `.aws\credentials`, `.env`): always ask.
+        FileOperation::Copy { from, to, .. } | FileOperation::Move { from, to, .. }
+            if is_secret_path(from) || is_secret_path(to) =>
+        {
             (Capability::FileWrite, ActionRisk::Destructive)
         }
         FileOperation::Rename { path, new_name }
@@ -271,16 +291,26 @@ const OCR_LEGEND_CHARS: usize = 60;
 fn ocr_marks(text: &ScreenText, marks: &mut Vec<Mark>) -> String {
     let mut number = marks.iter().map(|m| m.number).max().unwrap_or(0);
     let mut legend = String::new();
+    let mut added = 0usize;
     for line in text.lines.iter().filter(|l| !l.text.trim().is_empty()) {
-        if legend.lines().count() >= MAX_OCR_MARKS || line.bounds.width() <= 0 {
+        if added >= MAX_OCR_MARKS {
             break;
         }
+        if line.bounds.width() <= 0 || line.bounds.height() <= 0 {
+            continue;
+        }
         number += 1;
+        added += 1;
         marks.push(Mark {
             rect: line.bounds,
             number,
         });
-        let shown: String = line.text.chars().take(OCR_LEGEND_CHARS).collect();
+        let shown: String = line
+            .text
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(OCR_LEGEND_CHARS)
+            .collect();
         legend.push_str(&format!(
             "{number} \"{shown}\" click {},{}\n",
             line.bounds.left + line.bounds.width() / 2,
@@ -721,33 +751,35 @@ impl Engine {
         request: LaunchRequest,
     ) -> WinwrightResult<LaunchResult> {
         let started = Instant::now();
-        // The prompt names what would really start, and policy judges that too: a bare name
-        // can resolve (App Paths) to another program.
-        let resolved = match self.processes.as_deref() {
-            Some(p) => p.resolve_launch(&request),
-            None => Ok(request.app.clone()),
-        };
-        let shown = resolved.as_deref().unwrap_or(&request.app);
-        // Launching an interpreter with arguments is shell execution and is gated like it.
-        let action = proposed(
-            "app_launch",
-            stricter(program_capability(&request.app), program_capability(shown)),
-            ActionRisk::Normal,
-            Some(request.app.clone()),
-        );
-        let target = action.target.clone();
-        // Arguments a shortcut adds are shown too: the person approves the whole command line.
-        let args = match self.processes.as_deref() {
-            Some(p) => p
-                .launch_args(&request)
-                .unwrap_or_else(|_| request.args.clone()),
-            None => request.args.clone(),
-        };
-        let summary = format!("Launch {shown}{}", with_args(&args));
-        let program = LaunchedNames::new(shown, &request.app);
+        let mut target = None;
         let mut lease = None;
         let mut confirmed = false;
         let result = async {
+            self.ensure_running()?;
+            // The prompt names what would really start, and policy judges that too: a bare name
+            // can resolve (App Paths) to another program.
+            let resolved = match self.processes.as_deref() {
+                Some(p) => p.resolve_launch(&request),
+                None => Ok(request.app.clone()),
+            };
+            let shown = resolved.as_deref().unwrap_or(&request.app);
+            // Launching an interpreter with arguments is shell execution and is gated like it.
+            let action = proposed(
+                "app_launch",
+                stricter(program_capability(&request.app), program_capability(shown)),
+                ActionRisk::Normal,
+                Some(request.app.clone()),
+            );
+            target.clone_from(&action.target);
+            // Arguments a shortcut adds are shown too: the person approves the whole command line.
+            let args = match self.processes.as_deref() {
+                Some(p) => p
+                    .launch_args(&request)
+                    .unwrap_or_else(|_| request.args.clone()),
+                None => request.args.clone(),
+            };
+            let summary = format!("Launch {shown}{}", with_args(&args));
+            let program = LaunchedNames::new(shown, &request.app);
             resolved?;
             confirmed = self.permit(session, action, summary, &mut lease).await?;
             // Taken after the person answered: windows they opened meanwhile are not the app's.
@@ -928,23 +960,25 @@ impl Engine {
         request: ExecRequest,
     ) -> WinwrightResult<ExecResult> {
         let started = Instant::now();
-        let resolved = match self.processes.as_deref() {
-            Some(p) => p.resolve_program(&request),
-            None => Ok(request.program.clone()),
-        };
-        let shown = resolved.as_deref().unwrap_or(&request.program);
-        let capability = shell_capability(&request.program, shown);
-        let action = proposed(
-            "shell_execute",
-            capability,
-            ActionRisk::Sensitive,
-            Some(request.program.clone()),
-        );
-        let target = action.target.clone();
-        let summary = format!("Run {shown}{}", with_args(&request.args));
+        let mut target = None;
         let mut lease = None;
         let mut confirmed = false;
         let result = async {
+            self.ensure_running()?;
+            let resolved = match self.processes.as_deref() {
+                Some(p) => p.resolve_program(&request),
+                None => Ok(request.program.clone()),
+            };
+            let shown = resolved.as_deref().unwrap_or(&request.program);
+            let capability = shell_capability(&request.program, shown);
+            let action = proposed(
+                "shell_execute",
+                capability,
+                ActionRisk::Sensitive,
+                Some(request.program.clone()),
+            );
+            target.clone_from(&action.target);
+            let summary = format!("Run {shown}{}", with_args(&request.args));
             resolved?;
             confirmed = self.permit(session, action, summary, &mut lease).await?;
             let processes = self
@@ -978,32 +1012,34 @@ impl Engine {
         request: SessionStart,
     ) -> WinwrightResult<SessionInfo> {
         let started = Instant::now();
-        let exec = ExecRequest {
-            program: request.program.clone(),
-            args: request.args.clone(),
-            working_dir: request.working_dir.clone(),
-            timeout_ms: MAX_EXEC_TIMEOUT_MS,
-            max_output_bytes: 0,
-        };
-        let resolved = match self.processes.as_deref() {
-            Some(p) => p.resolve_program(&exec),
-            None => Ok(request.program.clone()),
-        };
-        let shown = resolved.as_deref().unwrap_or(&request.program);
-        let action = proposed(
-            "process_session",
-            shell_capability(&request.program, shown),
-            ActionRisk::Sensitive,
-            Some(request.program.clone()),
-        );
-        let target = action.target.clone();
-        let summary = format!(
-            "Start {shown}{} in the background",
-            with_args(&request.args)
-        );
+        let mut target = None;
         let mut lease = None;
         let mut confirmed = false;
         let result = async {
+            self.ensure_running()?;
+            let exec = ExecRequest {
+                program: request.program.clone(),
+                args: request.args.clone(),
+                working_dir: request.working_dir.clone(),
+                timeout_ms: MAX_EXEC_TIMEOUT_MS,
+                max_output_bytes: 0,
+            };
+            let resolved = match self.processes.as_deref() {
+                Some(p) => p.resolve_program(&exec),
+                None => Ok(request.program.clone()),
+            };
+            let shown = resolved.as_deref().unwrap_or(&request.program);
+            let action = proposed(
+                "process_session",
+                shell_capability(&request.program, shown),
+                ActionRisk::Sensitive,
+                Some(request.program.clone()),
+            );
+            target.clone_from(&action.target);
+            let summary = format!(
+                "Start {shown}{} in the background",
+                with_args(&request.args)
+            );
             resolved?;
             confirmed = self.permit(session, action, summary, &mut lease).await?;
             self.processes
@@ -1211,7 +1247,17 @@ mod tests {
         let text = ScreenText {
             language: "en-US".into(),
             lines: vec![
-                line("Play", 10, 10),
+                TextLine {
+                    text: "ZeroW".into(),
+                    bounds: PhysicalRect::new(0, 0, 0, 20),
+                    words: Vec::new(),
+                },
+                TextLine {
+                    text: "ZeroH".into(),
+                    bounds: PhysicalRect::new(0, 0, 50, 0),
+                    words: Vec::new(),
+                },
+                line("Play\nNow", 10, 10),
                 line("  ", 10, 40),
                 line("Settings", 10, 70),
             ],
@@ -1225,9 +1271,9 @@ mod tests {
         assert_eq!(
             marks.iter().map(|m| m.number).collect::<Vec<_>>(),
             [7, 8, 9],
-            "blank lines get no number; numbers continue after the refs"
+            "blank, zero-width and zero-height lines get no number; numbers continue after the refs"
         );
-        assert!(legend.contains("8 \"Play\" click 60,20\n"), "{legend}");
+        assert!(legend.contains("8 \"Play Now\" click 60,20\n"), "{legend}");
         assert!(legend.contains("9 \"Settings\" click 60,80\n"), "{legend}");
         assert_eq!(ocr_marks(&ScreenText::default(), &mut marks), "");
     }
@@ -1270,15 +1316,26 @@ mod tests {
         let risk = |json: &str| super::file_risk(&serde_json::from_str(json).unwrap()).1;
         for json in [
             r#"{"op":"copy","from":"C:\\Users\\a\\Documents\\work\\k","to":"C:\\Users\\a\\.ssh\\authorized_keys"}"#,
+            r#"{"op":"copy","from":"C:\\Users\\a\\.ssh\\id_rsa","to":"C:\\Users\\a\\Documents\\x.txt"}"#,
+            r#"{"op":"copy","from":"C:\\code\\.env","to":"C:\\Users\\a\\Documents\\x.txt"}"#,
             r#"{"op":"move","from":"C:\\Users\\a\\Documents\\work\\k","to":"C:\\Users\\a\\.claude\\settings.json"}"#,
+            r#"{"op":"move","from":"C:\\Users\\a\\.ssh\\id_rsa","to":"C:\\Users\\a\\Documents\\x.txt"}"#,
+            r#"{"op":"move","from":"C:\\code\\.env","to":"C:\\Users\\a\\Documents\\x.txt"}"#,
             r#"{"op":"rename","path":"C:\\Users\\a\\Documents\\x.txt","newName":".env"}"#,
             r#"{"op":"read","path":"\\\\server\\share\\notes.txt"}"#,
+            r#"{"op":"read","path":"/\\server\\share\\notes.txt"}"#,
+            r#"{"op":"read","path":"\\/server/share/notes.txt"}"#,
+            r#"{"op":"read","path":"\\\\?\\UNC\\server\\share\\notes.txt"}"#,
             r#"{"op":"list","path":"\\\\server\\share"}"#,
         ] {
             assert_eq!(risk(json), ActionRisk::Destructive, "{json}");
         }
         assert_eq!(
             risk(r#"{"op":"read","path":"C:\\Users\\a\\Documents\\notes.txt"}"#),
+            ActionRisk::ReadOnly
+        );
+        assert_eq!(
+            risk(r#"{"op":"read","path":"\\\\?\\C:\\Users\\a\\Documents\\notes.txt"}"#),
             ActionRisk::ReadOnly
         );
     }
