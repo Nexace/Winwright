@@ -106,7 +106,19 @@ impl UiaBackend {
             () = &mut deadline_sleep => return Err(timeout()),
         }
         tokio::select! {
-            result = rx => result.map_err(|_| unavailable())?,
+            result = rx => match result {
+                Ok(res) => res,
+                Err(_) if mutating && ctx.cancel.is_cancelled() => Err(WinwrightError::ActionOutcomeUnknown {
+                    operation: operation.to_owned(),
+                    reason: "cancelled after dispatch; the action may have run".to_owned(),
+                }),
+                Err(_) if mutating => Err(WinwrightError::ActionOutcomeUnknown {
+                    operation: operation.to_owned(),
+                    reason: "the automation worker stopped after dispatch; the action may have run".to_owned(),
+                }),
+                Err(_) if ctx.cancel.is_cancelled() => Err(WinwrightError::Cancelled),
+                Err(_) => Err(unavailable()),
+            },
             () = ctx.cancel.cancelled() => Err(if mutating {
                 WinwrightError::ActionOutcomeUnknown {
                     operation: operation.to_owned(),

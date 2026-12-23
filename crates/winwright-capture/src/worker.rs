@@ -16,7 +16,7 @@ use crate::monitors::{self, Monitor, PhysicalDpiScope};
 use crate::raster::{
     Bgra, LocalRect, blit, force_opaque, plan_region, region_size, top_left, union,
 };
-use crate::wgc::{Items, Source, WarmSession, Wgc, is_device_lost_err};
+use crate::wgc::{Items, Source, Wgc, is_device_lost_err};
 use crate::wic::Wic;
 use crate::window;
 
@@ -229,8 +229,9 @@ impl Worker {
         Ok((image, top_left(&bounds)))
     }
 
-    /// Grabs `source` with a warm WGC session when one fits, else opens a new one (kept warm).
-    /// On DXGI device loss, invalidates all warm sessions, recreates the D3D11 device, and retries once.
+    /// Grabs `source` with a fresh one-shot WGC session (reusing the cached `GraphicsCaptureItem`
+    /// when one fits) so consecutive captures never return a stale cached frame.
+    /// On DXGI device loss, invalidates all cached items, recreates the D3D11 device, and retries once.
     fn grab(
         &mut self,
         source: Source,
@@ -242,22 +243,26 @@ impl Worker {
             if self.wgc.device_lost() {
                 self.reset_device()?;
             }
-            if let Some(mut warm) = self.items.take(source, bounds) {
-                match self.wgc.grab_from(&mut warm.capture, crop, true, deadline) {
+            if let Some(item) = self.items.take(source, bounds) {
+                match self
+                    .wgc
+                    .open_session(&item)
+                    .and_then(|capture| self.wgc.grab_from(&capture, crop, deadline))
+                {
                     Ok(image) => {
-                        self.items.put(source, bounds, warm);
+                        self.items.put(source, bounds, item);
                         return Ok(image);
                     }
                     Err(WinwrightError::Cancelled) => return Err(WinwrightError::Cancelled),
                     Err(e) if is_device_lost_err(&e) && attempt == 0 => {
                         tracing::warn!(%e, "D3D11 device lost; recreating capture device");
-                        drop(warm);
+                        drop(item);
                         self.reset_device()?;
                         continue;
                     }
                     Err(e) => {
-                        tracing::debug!(%e, "warm capture session failed; opening a new one");
-                        drop(warm);
+                        tracing::debug!(%e, "cached capture item failed; creating a new one");
+                        drop(item);
                     }
                 }
             }
@@ -269,7 +274,7 @@ impl Worker {
                 }
                 Err(e) => return Err(e),
             };
-            let mut capture = match self.wgc.open_session(&item) {
+            let capture = match self.wgc.open_session(&item) {
                 Ok(c) => c,
                 Err(e) if is_device_lost_err(&e) && attempt == 0 => {
                     self.reset_device()?;
@@ -277,10 +282,9 @@ impl Worker {
                 }
                 Err(e) => return Err(e),
             };
-            match self.wgc.grab_from(&mut capture, crop, false, deadline) {
+            match self.wgc.grab_from(&capture, crop, deadline) {
                 Ok(image) => {
-                    self.items
-                        .put(source, bounds, WarmSession { item, capture });
+                    self.items.put(source, bounds, item);
                     return Ok(image);
                 }
                 Err(e) if is_device_lost_err(&e) && attempt == 0 => {

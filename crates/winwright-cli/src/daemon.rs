@@ -146,14 +146,29 @@ pub(crate) fn read_bounded_line(
 }
 
 /// Sends one request to a running daemon if reachable; returns `None` when no daemon is active
-/// so callers fall back seamlessly to local execution.
+/// so callers fall back seamlessly to local execution. Removes stale `daemon.json` files whose PID
+/// is no longer alive.
 pub(crate) fn try_forward(
     path: &Path,
     session: &str,
     json: bool,
     args: &[String],
 ) -> Option<DaemonResponse> {
+    try_forward_with(path, session, json, args, winwright_win32::is_process_alive)
+}
+
+pub(crate) fn try_forward_with(
+    path: &Path,
+    session: &str,
+    json: bool,
+    args: &[String],
+    is_alive: impl FnOnce(u32) -> bool,
+) -> Option<DaemonResponse> {
     let info = read_info(path)?;
+    if !is_alive(info.pid) {
+        let _ = fs::remove_file(path);
+        return None;
+    }
     let addr = SocketAddr::from(([127, 0, 0, 1], info.port));
     let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).ok()?;
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
@@ -280,14 +295,15 @@ pub(crate) fn spawn_accept_loop(
         });
 }
 
-/// Runs the async daemon loop until `idle` elapses with no requests (and no running background
-/// process sessions). `on_exit` runs cleanly before returning.
+/// Runs the async daemon loop until `shutdown` fires or `idle` elapses with no requests (and no
+/// running background process sessions).
 pub(crate) async fn serve_loop<F, Fut>(
     mut rx: tokio::sync::mpsc::Receiver<(
         DaemonRequest,
         tokio::sync::oneshot::Sender<DaemonResponse>,
     )>,
     idle: Option<Duration>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
     has_running_sessions: impl Fn() -> bool,
     mut handle: F,
 ) where
@@ -296,6 +312,10 @@ pub(crate) async fn serve_loop<F, Fut>(
 {
     let mut last_activity = Instant::now();
     loop {
+        if *shutdown.borrow() {
+            tracing::info!("daemon shutdown signal received; shutting down");
+            break;
+        }
         let wait = match idle {
             Some(limit) => {
                 let elapsed = last_activity.elapsed();
@@ -313,15 +333,34 @@ pub(crate) async fn serve_loop<F, Fut>(
             }
             None => Duration::from_secs(3600),
         };
-        match tokio::time::timeout(wait, rx.recv()).await {
-            Ok(Some((req, reply))) => {
-                last_activity = Instant::now();
-                let resp = handle(req).await;
-                let _ = reply.send(resp);
+        let sleep = tokio::time::sleep(wait);
+        tokio::pin!(sleep);
+        tokio::select! {
+            () = async {
+                loop {
+                    if *shutdown.borrow() {
+                        return;
+                    }
+                    if shutdown.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            } => {
+                tracing::info!("daemon shutdown signal received; shutting down");
+                break;
             }
-            Ok(None) => break,
-            Err(_) => {
-                if idle.is_some() && last_activity.elapsed() >= idle.unwrap_or_default() {
+            msg = rx.recv() => match msg {
+                Some((req, reply)) => {
+                    last_activity = Instant::now();
+                    let resp = handle(req).await;
+                    let _ = reply.send(resp);
+                }
+                None => break,
+            },
+            () = &mut sleep => {
+                if let Some(limit) = idle
+                    && last_activity.elapsed() >= limit
+                {
                     if has_running_sessions() {
                         last_activity = Instant::now();
                     } else {
@@ -452,10 +491,12 @@ mod tests {
     #[tokio::test]
     async fn serve_loop_shuts_down_after_idle_timeout() {
         let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let started = Instant::now();
         serve_loop(
             rx,
             Some(Duration::from_millis(40)),
+            shutdown_rx,
             || false,
             |_| async {
                 DaemonResponse {
@@ -467,5 +508,55 @@ mod tests {
         )
         .await;
         assert!(started.elapsed() >= Duration::from_millis(35));
+    }
+
+    #[tokio::test]
+    async fn serve_loop_shuts_down_on_signal() {
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let started = Instant::now();
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = shutdown_tx.send(true);
+        });
+        serve_loop(
+            rx,
+            Some(Duration::from_secs(10)),
+            shutdown_rx,
+            || true,
+            |_| async {
+                DaemonResponse {
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    exit_code: 0,
+                }
+            },
+        )
+        .await;
+        trigger.await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn stale_info_file_is_removed_when_pid_is_dead() {
+        let dir = std::env::temp_dir().join(format!(
+            "winwright-daemon-stale-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("daemon.json");
+        write_info_atomic(
+            &path,
+            &DaemonInfo {
+                port: 12345,
+                token: "deadbeef".into(),
+                pid: 999_999,
+            },
+        )
+        .unwrap();
+        assert!(path.exists());
+        assert!(try_forward_with(&path, "cli", false, &[], |_| false).is_none());
+        assert!(!path.exists(), "stale daemon.json should be removed");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

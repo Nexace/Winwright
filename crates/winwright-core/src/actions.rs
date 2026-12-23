@@ -425,10 +425,12 @@ fn hit_matches_target(
 /// document holds it and grew by exactly its length, or holds only it (typing replaced a
 /// selection). Typing that went elsewhere, was garbled, or landed twice fails.
 fn arrived(before: &str, after: &str, text: &str) -> bool {
+    let before = line_breaks_as_newlines(before);
+    let after = line_breaks_as_newlines(after);
     let text = line_breaks_as_newlines(text);
     let len = |s: &str| s.chars().count();
     after.contains(text.as_str())
-        && (len(after) == len(before) + len(&text) || after.trim_end_matches('\n') == text)
+        && (len(&after) == len(&before) + len(&text) || after.trim_end_matches('\n') == text)
 }
 
 /// The lines typed text submits, one per line break; text after the last break is only typed.
@@ -2438,6 +2440,37 @@ impl Engine {
         Ok(step)
     }
 
+    /// Scrolls an off-screen item into view and updates `item.props` with the post-scroll state.
+    async fn scroll_item_fresh(&self, item: &mut Resolved, ctx: &OperationContext) {
+        if !item.props.offscreen || !item.props.has_pattern(UiPattern::ScrollItem) {
+            return;
+        }
+        let scrolled = self
+            .pattern(item, UiPatternAction::ScrollIntoView, ctx)
+            .await;
+        if let Ok(out) = scrolled
+            && let Some(after) = out.props_after
+        {
+            item.props = after;
+        } else if let Ok(refreshed) = self.uia.refresh(item.key, ctx).await {
+            item.props = refreshed;
+        }
+    }
+
+    /// Clickable point for an option item that is currently on-screen (never returns a stale
+    /// off-screen coordinate).
+    fn visible_item_point(&self, props: &UiProps) -> Option<PhysicalPoint> {
+        if props.offscreen {
+            return None;
+        }
+        let bounds = props.bounds?;
+        let mut areas = Vec::new();
+        if let Some(screen) = self.windows.virtual_screen() {
+            areas.push(screen);
+        }
+        visible_click_point(Some(bounds.center()), Some(bounds), &areas)
+    }
+
     /// Selects or invokes `option` (or writes it into an editable container) and commits a
     /// classic drop-down whose list is still open. Returns the step and the text the container
     /// must show afterwards (combo boxes are verified by value).
@@ -2450,12 +2483,8 @@ impl Engine {
         ctx: &OperationContext,
     ) -> WinwrightResult<(Step, String)> {
         let (mut step, expected) = match self.find_item(session, r, option, ctx).await {
-            Ok(item) => {
-                if item.props.offscreen && item.props.has_pattern(UiPattern::ScrollItem) {
-                    let _ = self
-                        .pattern(&item, UiPatternAction::ScrollIntoView, ctx)
-                        .await;
-                }
+            Ok(mut item) => {
+                self.scroll_item_fresh(&mut item, ctx).await;
                 if !is_combo && selects_by_click(&item.props) && self.input.is_some() {
                     let clicked = self.select_item(&item, ctx).await;
                     let selected = match &clicked {
@@ -2470,16 +2499,18 @@ impl Engine {
                     step.verified = selected;
                     return Ok((step, item.props.name.trim().to_owned()));
                 }
-                let item_point = item.props.bounds.map(|b| b.center());
                 let (action, method) = if item.props.has_pattern(UiPattern::SelectionItem) {
                     (UiPatternAction::Select, ActionMethod::SelectionItemPattern)
                 } else if item.props.has_pattern(UiPattern::Invoke) {
                     (UiPatternAction::Invoke, ActionMethod::InvokePattern)
                 } else if is_combo && self.input.is_some() {
-                    let pt = item_point.ok_or_else(|| WinwrightError::UnsupportedPattern {
-                        element: item.label(),
-                        pattern: "SelectionItem/Invoke".into(),
-                    })?;
+                    let Some(pt) = self.visible_item_point(&item.props) else {
+                        self.release(vec![item.key]).await;
+                        return Err(WinwrightError::UnsupportedPattern {
+                            element: item.label(),
+                            pattern: "SelectionItem/Invoke".into(),
+                        });
+                    };
                     let expected = item.props.name.trim().to_owned();
                     self.release(vec![item.key]).await;
                     self.input()?.click(pt, MouseButton::Left, 1, ctx).await?;
@@ -2495,9 +2526,16 @@ impl Engine {
                     });
                 };
                 let expected = item.props.name.trim().to_owned();
-                let out = self.pattern(&item, action, ctx).await;
-                self.release(vec![item.key]).await;
-                let out = out?;
+                let out = match self.pattern(&item, action, ctx).await {
+                    Ok(out) => out,
+                    Err(e) => {
+                        self.release(vec![item.key]).await;
+                        return Err(e);
+                    }
+                };
+                if let Some(after) = &out.props_after {
+                    item.props = after.clone();
+                }
                 let mut step = Step::new(method);
                 // For lists/tabs/trees the item's own state is the truth; a combo box is
                 // checked by its value.
@@ -2507,21 +2545,50 @@ impl Engine {
                         .as_ref()
                         .is_some_and(|a| a.selected == Some(true));
                 // HTML <select> and Win32 Font dialog comboboxes often ignore UIA Select alone;
-                // fall back to clicking the option element when the combo value did not update.
-                if is_combo
-                    && let Some(pt) = item_point
-                    && let Some(input) = self.input.as_deref()
-                    && let Ok(now) = self.uia.refresh(r.key, ctx).await
-                    && !now
-                        .value
+                // refresh the item's post-scroll/post-select bounds before falling back to a click,
+                // then to ValuePattern on editable combos if the item stayed off-screen or ignored clicks.
+                let combo_matches = |p: &UiProps| {
+                    p.value
                         .as_deref()
                         .is_some_and(|v| v.trim().eq_ignore_ascii_case(&expected))
+                };
+                if is_combo
+                    && let Ok(now) = self.uia.refresh(r.key, ctx).await
+                    && !combo_matches(&now)
                     && now.expand_state != Some(ExpandState::Collapsed)
                 {
-                    let _ = input.click(pt, MouseButton::Left, 1, ctx).await;
-                    step.warnings
-                        .push("clicked combo option to commit selection".into());
+                    let mut clicked_fallback = false;
+                    if let Some(input) = self.input.as_deref() {
+                        if let Ok(refreshed) = self.uia.refresh(item.key, ctx).await {
+                            item.props = refreshed;
+                        }
+                        if item.props.offscreen {
+                            self.scroll_item_fresh(&mut item, ctx).await;
+                        }
+                        if let Some(pt) = self.visible_item_point(&item.props) {
+                            let _ = input.click(pt, MouseButton::Left, 1, ctx).await;
+                            clicked_fallback = true;
+                            step.warnings
+                                .push("clicked combo option to commit selection".into());
+                        }
+                    }
+                    let committed =
+                        clicked_fallback && self.poll_until(r, ctx, combo_matches).await.is_some();
+                    if !committed
+                        && r.props.has_pattern(UiPattern::Value)
+                        && r.props.value_read_only == Some(false)
+                        && let Ok(set_out) = self
+                            .pattern(r, UiPatternAction::SetValue(expected.clone()), ctx)
+                            .await
+                    {
+                        if set_out.props_after.as_ref().is_some_and(combo_matches) {
+                            step.method = ActionMethod::ValuePattern;
+                        }
+                        step.warnings
+                            .push("set editable combo box value to commit option".into());
+                    }
                 }
+                self.release(vec![item.key]).await;
                 (step, expected)
             }
             Err(WinwrightError::ElementNotFound { .. })

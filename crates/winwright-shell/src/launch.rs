@@ -357,11 +357,12 @@ fn classify_path(path: PathBuf, app: &str) -> WinwrightResult<Target> {
             if on_network(&path) {
                 return Err(remote_executable(&path));
             }
-            let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+            let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
             if on_network(&canonical) {
                 return Err(remote_executable(&canonical));
             }
-            Ok(Target::Shell(strip_verbatim(canonical).into_os_string()))
+            let target = preferred_path(path, strip_verbatim(canonical));
+            Ok(Target::Shell(target.into_os_string()))
         }
         Ok(_) => classify_file(path),
         Err(_)
@@ -385,7 +386,7 @@ fn classify_file(path: PathBuf) -> WinwrightResult<Target> {
         return Err(remote_executable(&path));
     }
     // Resolve symlinks/junctions so neither alias nor target can bypass policy or network checks.
-    let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+    let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
     if on_network(&canonical) {
         return Err(remote_executable(&canonical));
     }
@@ -395,10 +396,25 @@ fn classify_file(path: PathBuf) -> WinwrightResult<Target> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     check_extension(&canon_name)?;
+    let target = preferred_path(path, canonical);
     if is_executable(&name) || is_executable(&canon_name) {
-        Ok(Target::Process(canonical))
+        Ok(Target::Process(target))
     } else {
-        Ok(Target::Shell(canonical.into_os_string()))
+        Ok(Target::Shell(target.into_os_string()))
+    }
+}
+
+/// Keeps `original` when `canonical` differs only in ASCII casing (e.g. `system32` vs
+/// `System32` from `GetSystemDirectoryW`), while keeping resolved symlink/junction/8.3 targets.
+fn preferred_path(original: PathBuf, canonical: PathBuf) -> PathBuf {
+    if original
+        .to_str()
+        .zip(canonical.to_str())
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+    {
+        original
+    } else {
+        canonical
     }
 }
 
@@ -1145,6 +1161,24 @@ mod tests {
         assert_eq!(
             strip_verbatim(PathBuf::from(r"C:\Windows\notepad.exe")),
             PathBuf::from(r"C:\Windows\notepad.exe")
+        );
+    }
+
+    #[test]
+    fn preferred_path_preserves_casing_only_when_same_target() {
+        assert_eq!(
+            preferred_path(
+                PathBuf::from(r"C:\Windows\system32\notepad.exe"),
+                PathBuf::from(r"C:\Windows\System32\notepad.exe")
+            ),
+            PathBuf::from(r"C:\Windows\system32\notepad.exe")
+        );
+        assert_eq!(
+            preferred_path(
+                PathBuf::from(r"C:\links\notepad.exe"),
+                PathBuf::from(r"C:\Windows\System32\notepad.exe")
+            ),
+            PathBuf::from(r"C:\Windows\System32\notepad.exe")
         );
     }
 }

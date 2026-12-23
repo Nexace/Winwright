@@ -9,6 +9,7 @@ mod windows_enum;
 
 pub use control::current_integrity;
 pub use dpi::enable_per_monitor_dpi_awareness;
+pub use process::is_process_alive;
 
 /// Generates `len` cryptographically random bytes encoded as lowercase hex using the OS CSPRNG.
 pub fn random_token_hex(bytes: usize) -> Result<String, winwright_contracts::WinwrightError> {

@@ -308,6 +308,79 @@ impl Drop for Activity {
     }
 }
 
+/// Registers a Win32 console control handler for Ctrl+C, Ctrl+Break, close, logoff, and shutdown.
+/// Removes `cleanup_path` synchronously inside the handler (covering hard termination on
+/// `CTRL_CLOSE_EVENT`) and invokes `on_shutdown` so the caller can exit cleanly.
+pub struct ConsoleCtrlGuard;
+
+struct CtrlState {
+    cleanup_path: std::path::PathBuf,
+    on_shutdown: Box<dyn Fn() + Send + 'static>,
+}
+
+static CTRL_STATE: std::sync::Mutex<Option<CtrlState>> = std::sync::Mutex::new(None);
+
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> windows::core::BOOL {
+    use windows::Win32::System::Console::{
+        CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
+    };
+    if !matches!(
+        ctrl_type,
+        CTRL_C_EVENT
+            | CTRL_BREAK_EVENT
+            | CTRL_CLOSE_EVENT
+            | CTRL_LOGOFF_EVENT
+            | CTRL_SHUTDOWN_EVENT
+    ) {
+        return windows::core::BOOL(0);
+    }
+    if let Ok(guard) = CTRL_STATE.lock()
+        && let Some(state) = guard.as_ref()
+    {
+        let _ = std::fs::remove_file(&state.cleanup_path);
+        (state.on_shutdown)();
+    }
+    windows::core::BOOL(1)
+}
+
+impl ConsoleCtrlGuard {
+    pub fn register(
+        cleanup_path: std::path::PathBuf,
+        on_shutdown: impl Fn() + Send + 'static,
+    ) -> WinwrightResult<Self> {
+        use windows::Win32::System::Console::SetConsoleCtrlHandler;
+        *CTRL_STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(CtrlState {
+            cleanup_path,
+            on_shutdown: Box::new(on_shutdown),
+        });
+        // SAFETY: `console_ctrl_handler` matches the Win32 `PHANDLER_ROUTINE` ABI and reads only
+        // static synchronized state.
+        if let Err(e) = unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler), true) } {
+            *CTRL_STATE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            return Err(WinwrightError::Platform {
+                operation: "SetConsoleCtrlHandler".into(),
+                hresult: e.code().0,
+            });
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for ConsoleCtrlGuard {
+    fn drop(&mut self) {
+        use windows::Win32::System::Console::SetConsoleCtrlHandler;
+        // SAFETY: unregisters the handler installed by `register`.
+        let _ = unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler), false) };
+        *CTRL_STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

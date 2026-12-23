@@ -774,6 +774,10 @@ async fn serve_daemon(config: Config, idle_minutes: u64) -> Result<(), Winwright
         daemon::info_path().ok_or_else(|| WinwrightError::invalid("LOCALAPPDATA is not set"))?;
     let token = winwright_win32::random_token_hex(32)?;
     let (listener, info, _info_guard) = daemon::bind_listener(&path, token.clone())?;
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let _ctrl_guard = winwright_win32::shared::ConsoleCtrlGuard::register(path, move || {
+        let _ = shutdown_tx.send(true);
+    })?;
 
     let overlays = config.overlay.enabled;
     let uia = winwright_uia::UiaBackend::start()?;
@@ -806,6 +810,7 @@ async fn serve_daemon(config: Config, idle_minutes: u64) -> Result<(), Winwright
     daemon::serve_loop(
         rx,
         idle,
+        shutdown_rx,
         move || {
             engine_sessions
                 .session_list()

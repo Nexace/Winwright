@@ -260,6 +260,7 @@ const SECRET_FILES: &[&str] = &[
     "id_dsa",
     "id_ecdsa",
     "id_ed25519",
+    "authorized_keys",
     "login data",
     "cookies",
     "cookies.sqlite",
@@ -629,6 +630,7 @@ mod tests {
             r"C:\Users\a\.cursor\mcp.json",
             r"C:\Users\a\.config\opencode\opencode.json",
             r"C:\Users\a\Documents\PowerShell\Microsoft.PowerShell_profile.ps1",
+            r"C:\temp\authorized_keys",
         ] {
             assert!(is_secret_path(Path::new(path)), "{path}");
         }

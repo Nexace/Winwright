@@ -418,7 +418,11 @@ fn break_button_tie(matches: &[Match], top: &[usize]) -> Option<usize> {
     let only_button_like = top.iter().all(|&i| {
         matches!(
             matches[i].node.props.role,
-            ControlRole::Button | ControlRole::SplitButton | ControlRole::MenuItem
+            ControlRole::Button
+                | ControlRole::SplitButton
+                | ControlRole::MenuItem
+                | ControlRole::Dialog
+                | ControlRole::Window
         )
     });
     if !only_button_like {
