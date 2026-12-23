@@ -7,9 +7,10 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetCursorPos,
-    GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    WS_EX_TOPMOST,
+    GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, WS_EX_TOPMOST,
 };
 use windows::core::{BOOL, PCWSTR, w};
 use winwright_contracts::geometry::{PhysicalPoint, PhysicalRect};
@@ -209,6 +210,19 @@ pub fn cursor_position() -> WinwrightResult<PhysicalPoint> {
         hresult: e.code().0,
     })?;
     Ok(PhysicalPoint { x: p.x, y: p.y })
+}
+
+pub fn virtual_screen() -> Option<PhysicalRect> {
+    // SAFETY: GetSystemMetrics only reads system-wide metrics; no pointers involved.
+    let (x, y, cx, cy) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    (cx > 0 && cy > 0).then(|| PhysicalRect::new(x, y, x.saturating_add(cx), y.saturating_add(cy)))
 }
 
 #[cfg(test)]

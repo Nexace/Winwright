@@ -616,6 +616,31 @@ mod tests {
     }
 
     #[test]
+    fn quotes_and_symbols_are_preserved_as_unicode_events() {
+        let sample = r#"say "hello" 'world' !@#$%^&*()-_=+[]{}|;:,<.>/?`~"#;
+        let batches = plan_text(sample, &UsLayout).unwrap();
+        let flat: Vec<RawInput> = batches.into_iter().flatten().collect();
+        let down_units: Vec<u16> = flat
+            .iter()
+            .filter_map(|e| match e {
+                RawInput::Unicode { unit, down: true } => Some(*unit),
+                _ => None,
+            })
+            .collect();
+        let up_units: Vec<u16> = flat
+            .iter()
+            .filter_map(|e| match e {
+                RawInput::Unicode { unit, down: false } => Some(*unit),
+                _ => None,
+            })
+            .collect();
+        let expected: Vec<u16> = sample.encode_utf16().collect();
+        assert_eq!(down_units, expected);
+        assert_eq!(up_units, expected);
+        assert!(down_units.contains(&u16::from(b'"')));
+    }
+
+    #[test]
     fn surrogate_pairs_are_two_units_in_order() {
         let batches = plan_text("😀", &UsLayout).unwrap();
         assert_eq!(

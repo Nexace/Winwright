@@ -248,20 +248,64 @@ fn wants_value(role: ControlRole) -> bool {
     )
 }
 
-/// Fetches `ValuePattern.Value` live — never for sensitive fields, which are not read at all.
+/// True for console buffer elements whose text lives in `TextPattern` rather than `ValuePattern`.
+fn is_console_buffer(props: &UiProps) -> bool {
+    let class = props.class_name.as_str();
+    class.eq_ignore_ascii_case("TermControl")
+        || class.eq_ignore_ascii_case("ConsoleWindowClass")
+        || class.eq_ignore_ascii_case("CASCADIA_HOSTING_WINDOW_CLASS")
+        || (props.role == ControlRole::Document
+            && (props.automation_id.eq_ignore_ascii_case("Text Area")
+                || props.name.eq_ignore_ascii_case("Text Area")))
+}
+
+/// Tail summary of a console buffer read through `TextPattern` (non-empty lines near the end).
+fn console_text_summary(raw: &str, max_chars: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let count = trimmed.chars().count();
+    let summary = if count <= max_chars {
+        trimmed.to_owned()
+    } else {
+        trimmed
+            .chars()
+            .skip(count - max_chars)
+            .collect::<String>()
+            .trim_start()
+            .to_owned()
+    };
+    (!summary.is_empty()).then_some(summary)
+}
+
+/// Fetches `ValuePattern.Value` live (or a tail summary via `TextPattern` for console buffers)
+/// — never for sensitive fields, which are not read at all.
 pub fn read_value(el: &IUIAutomationElement, props: &mut UiProps) {
-    if !props.has_pattern(UiPattern::Value)
-        || !wants_value(props.role)
-        || winwright_security::is_sensitive(props)
-    {
+    if winwright_security::is_sensitive(props) {
         return;
     }
-    // SAFETY: live property read on an element owned by this thread.
-    let value = unsafe { el.GetCurrentPropertyValue(UIA_ValueValuePropertyId) }
-        .ok()
-        .map(OwnedVariant::new)
-        .and_then(|v| v.as_string());
-    props.value = value.map(|v| v.chars().take(MAX_VALUE_CHARS).collect());
+    if props.has_pattern(UiPattern::Value) && wants_value(props.role) {
+        // SAFETY: live property read on an element owned by this thread.
+        let value = unsafe { el.GetCurrentPropertyValue(UIA_ValueValuePropertyId) }
+            .ok()
+            .map(OwnedVariant::new)
+            .and_then(|v| v.as_string());
+        props.value = value.map(|v| v.chars().take(MAX_VALUE_CHARS).collect());
+    }
+    if props.value.is_none() && props.has_pattern(UiPattern::Text) && is_console_buffer(props) {
+        // SAFETY: live TextPattern read on an element owned by this thread.
+        let text = unsafe {
+            el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                .ok()
+                .and_then(|t| t.DocumentRange().ok())
+                .and_then(|r| r.GetText((MAX_VALUE_CHARS * 4) as i32).ok())
+                .map(|b| b.to_string())
+        };
+        if let Some(raw) = text {
+            props.value = console_text_summary(&raw, MAX_VALUE_CHARS);
+        }
+    }
 }
 
 /// Roles that never need their children walked for a snapshot.
@@ -274,4 +318,39 @@ pub fn skip_children(role: ControlRole) -> bool {
             | ControlRole::Image
             | ControlRole::ProgressBar
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn console_buffer_detection_matches_terminal_and_conhost() {
+        let mut p = UiProps {
+            class_name: "TermControl".into(),
+            ..Default::default()
+        };
+        assert!(is_console_buffer(&p));
+        p.class_name = "ConsoleWindowClass".into();
+        assert!(is_console_buffer(&p));
+        p.class_name = "Edit".into();
+        p.role = ControlRole::Document;
+        p.automation_id = "Text Area".into();
+        assert!(is_console_buffer(&p));
+        p.automation_id = "NotepadEditor".into();
+        assert!(!is_console_buffer(&p));
+    }
+
+    #[test]
+    fn console_text_summary_keeps_recent_tail() {
+        assert_eq!(console_text_summary("   \r\n  ", 20), None);
+        assert_eq!(
+            console_text_summary("PS C:\\> dir\n", 20).as_deref(),
+            Some("PS C:\\> dir")
+        );
+        assert_eq!(
+            console_text_summary("1234567890abcdefghij", 10).as_deref(),
+            Some("abcdefghij")
+        );
+    }
 }

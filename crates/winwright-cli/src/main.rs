@@ -51,7 +51,7 @@ struct Extras {
 impl Extras {
     fn for_command(command: &Command, config: &Config) -> Self {
         Self {
-            capture: matches!(command, Command::Screenshot(_)),
+            capture: matches!(command, Command::Screenshot(_) | Command::Ocr(_)),
             overlay: matches!(command, Command::Highlight(_)) && config.overlay.enabled,
             system: matches!(command, Command::Launch(_) | Command::Processes),
         }
@@ -129,6 +129,90 @@ fn print_windows(windows: &[WindowInfo]) {
             w.process_name,
             w.title,
         );
+    }
+}
+
+fn print_ocr(text: &winwright_contracts::capture::ScreenText, find: Option<&str>, json: bool) {
+    let rect = |r: &winwright_contracts::geometry::PhysicalRect| {
+        serde_json::json!([r.left, r.top, r.width(), r.height()])
+    };
+    let center = |r: &winwright_contracts::geometry::PhysicalRect| {
+        serde_json::json!([r.left + r.width() / 2, r.top + r.height() / 2])
+    };
+    let needle = find.map(str::to_lowercase).filter(|f| !f.trim().is_empty());
+    if json {
+        let value = match needle {
+            None => {
+                let lines: Vec<_> = text
+                    .lines
+                    .iter()
+                    .map(|l| serde_json::json!({"text": l.text, "box": rect(&l.bounds)}))
+                    .collect();
+                serde_json::json!({"language": text.language, "lines": lines, "pixels": "screen"})
+            }
+            Some(q) => {
+                let mut matches = Vec::new();
+                for line in &text.lines {
+                    let words: Vec<_> = line
+                        .words
+                        .iter()
+                        .filter(|w| w.text.to_lowercase().contains(&q))
+                        .collect();
+                    if words.is_empty() && line.text.to_lowercase().contains(&q) {
+                        matches.push(
+                            serde_json::json!({"text": line.text, "click": center(&line.bounds)}),
+                        );
+                    }
+                    for w in words {
+                        matches.push(serde_json::json!({
+                            "text": w.text,
+                            "line": line.text,
+                            "click": center(&w.bounds),
+                        }));
+                    }
+                }
+                serde_json::json!({
+                    "matches": matches,
+                    "hint": "click points are screen pixels",
+                })
+            }
+        };
+        print_json(&value);
+        return;
+    }
+    match needle {
+        None => {
+            if text.lines.is_empty() {
+                eprintln!("no text found");
+                return;
+            }
+            for line in &text.lines {
+                println!("{}", line.text);
+            }
+        }
+        Some(q) => {
+            let mut found = 0usize;
+            for line in &text.lines {
+                let words: Vec<_> = line
+                    .words
+                    .iter()
+                    .filter(|w| w.text.to_lowercase().contains(&q))
+                    .collect();
+                if words.is_empty() && line.text.to_lowercase().contains(&q) {
+                    let c = line.bounds.center();
+                    println!("{},{}  {}", c.x, c.y, line.text);
+                    found += 1;
+                }
+                for w in words {
+                    let c = w.bounds.center();
+                    println!("{},{}  {}", c.x, c.y, w.text);
+                    found += 1;
+                }
+            }
+            if found == 0 {
+                eprintln!("no matches");
+            }
+        }
     }
 }
 
@@ -936,6 +1020,11 @@ async fn run(cli: Cli) -> Result<(), WinwrightError> {
                     image.dpi
                 );
             }
+        }
+        Command::Ocr(a) => {
+            let session = engine.session(&cli_session(), "cli")?;
+            let text = engine.screen_text(&session, a.target()?).await?;
+            print_ocr(&text, a.find.as_deref(), json);
         }
         Command::Highlight(a) => {
             use winwright_contracts::overlay::{HighlightRequest, OverlayStyle};

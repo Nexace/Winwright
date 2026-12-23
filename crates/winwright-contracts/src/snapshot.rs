@@ -100,6 +100,9 @@ impl SnapshotRequest {
         if self.max_list_items == 0 {
             return Err("maxListItems must be at least 1".into());
         }
+        if let SnapshotTarget::Window(selector) = &self.target {
+            selector.validate()?;
+        }
         Ok(())
     }
 }
@@ -109,6 +112,8 @@ impl SnapshotRequest {
 pub struct WindowSummary {
     #[serde(rename = "ref")]
     pub reference: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hwnd: Option<u64>,
     pub title: String,
     pub process: String,
 }

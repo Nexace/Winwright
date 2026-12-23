@@ -190,9 +190,35 @@ impl Layout for UsLayout {
             '=' => 0xBB,
             '+' => 0x1BB,
             '-' => 0xBD,
+            '_' => 0x1BD,
             ',' => 0xBC,
+            '<' => 0x1BC,
             '.' => 0xBE,
+            '>' => 0x1BE,
             '/' => 0xBF,
+            '?' => 0x1BF,
+            ';' => 0xBA,
+            ':' => 0x1BA,
+            '\'' => 0xDE,
+            '"' => 0x1DE,
+            '[' => 0xDB,
+            '{' => 0x1DB,
+            '\\' => 0xDC,
+            '|' => 0x1DC,
+            ']' => 0xDD,
+            '}' => 0x1DD,
+            '`' => 0xC0,
+            '~' => 0x1C0,
+            '!' => 0x131,
+            '@' => 0x132,
+            '#' => 0x133,
+            '$' => 0x134,
+            '%' => 0x135,
+            '^' => 0x136,
+            '&' => 0x137,
+            '*' => 0x138,
+            '(' => 0x139,
+            ')' => 0x130,
             // AltGr+E, as on German layouts: Ctrl (2) + Alt (4).
             '€' => 0x645,
             _ => -1,
@@ -354,6 +380,11 @@ mod tests {
         assert_eq!(
             resolve_chord(&[Key::Ctrl, Key::Ctrl, Key::Char('c')], &UsLayout).unwrap(),
             [VK_CONTROL.0, u16::from(b'C')]
+        );
+        // Double quote needs Shift + VK_OEM_7 on US layouts.
+        assert_eq!(
+            resolve_chord(&[Key::Char('"')], &UsLayout).unwrap(),
+            [VK_SHIFT.0, 0xDE]
         );
         assert_eq!(resolve_chord(&[Key::Alt], &UsLayout).unwrap(), [VK_MENU.0]);
     }

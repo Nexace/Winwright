@@ -304,6 +304,11 @@ pub trait WindowBackend: Send + Sync {
     fn cursor_position(&self) -> WinwrightResult<PhysicalPoint>;
     fn process_name(&self, pid: u32) -> String;
 
+    /// Virtual desktop bounds in physical pixels (may have negative origin on multi-monitor).
+    fn virtual_screen(&self) -> Option<PhysicalRect> {
+        None
+    }
+
     /// When the person last used the keyboard or mouse (a tick count in milliseconds; never
     /// which key). `None` when unknown.
     fn last_input_ms(&self) -> Option<u64> {

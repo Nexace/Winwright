@@ -62,6 +62,31 @@ impl PhysicalRect {
             && self.top < other.bottom
             && other.top < self.bottom
     }
+
+    pub const fn intersection(&self, other: &Self) -> Option<Self> {
+        let left = if self.left > other.left {
+            self.left
+        } else {
+            other.left
+        };
+        let top = if self.top > other.top {
+            self.top
+        } else {
+            other.top
+        };
+        let right = if self.right < other.right {
+            self.right
+        } else {
+            other.right
+        };
+        let bottom = if self.bottom < other.bottom {
+            self.bottom
+        } else {
+            other.bottom
+        };
+        let r = Self::new(left, top, right, bottom);
+        if r.is_empty() { None } else { Some(r) }
+    }
 }
 
 impl From<[i32; 4]> for PhysicalRect {
@@ -114,5 +139,13 @@ mod tests {
         assert_eq!(r.center(), PhysicalPoint { x: 0, y: 0 });
         let r2 = PhysicalRect::new(i32::MIN, 0, i32::MAX, 10);
         assert_eq!(r2.center(), PhysicalPoint { x: 0, y: 5 });
+    }
+
+    #[test]
+    fn intersection_handles_overlap_and_disjoint() {
+        let a = PhysicalRect::new(10, 20, 100, 80);
+        let b = PhysicalRect::new(50, 40, 200, 120);
+        assert_eq!(a.intersection(&b), Some(PhysicalRect::new(50, 40, 100, 80)));
+        assert_eq!(a.intersection(&PhysicalRect::new(100, 20, 200, 80)), None);
     }
 }

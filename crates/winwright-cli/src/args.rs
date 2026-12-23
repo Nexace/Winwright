@@ -85,6 +85,8 @@ pub enum Command {
     Wait(WaitArgs),
     /// Save an on-demand screenshot of a window, element region, monitor, or the desktop.
     Screenshot(ScreenshotArgs),
+    /// Read text from a window, monitor, region, or the desktop using Windows OCR.
+    Ocr(OcrArgs),
     /// Highlight an element with a click-through overlay (tutorial/debug).
     Highlight(HighlightArgs),
     /// Launch an app, shell URI (ms-settings:), or folder.
@@ -294,7 +296,14 @@ impl TargetArgs {
 
     pub fn optional_target(&self) -> WinwrightResult<Option<ElementTarget>> {
         if self.reference.is_none() && self.locator.is_empty() {
-            Ok(None)
+            match self.scope.target() {
+                scope @ SnapshotTarget::Window(_) => Ok(Some(ElementTarget {
+                    reference: None,
+                    locator: None,
+                    scope,
+                })),
+                _ => Ok(None),
+            }
         } else {
             self.target().map(Some)
         }
@@ -595,6 +604,25 @@ mod tests {
     }
 
     #[test]
+    fn type_and_press_preserve_window_scope_without_element_locator() {
+        let cli = Cli::try_parse_from([
+            "winwright",
+            "type",
+            "--window",
+            "PowerShell",
+            "--value",
+            "echo hi",
+        ])
+        .unwrap();
+        let Some(Command::Type(t)) = cli.command else {
+            panic!()
+        };
+        let target = t.target.optional_target().unwrap().unwrap();
+        assert!(target.reference.is_none() && target.locator.is_none());
+        assert!(matches!(target.scope, SnapshotTarget::Window(_)));
+    }
+
+    #[test]
     fn window_move_accepts_negative_coordinates() {
         let cli = Cli::try_parse_from([
             "winwright",
@@ -685,6 +713,29 @@ mod tests {
             panic!()
         };
         assert!(s.request().is_err());
+    }
+
+    #[test]
+    fn ocr_parses_window_find_and_json_flags() {
+        let cli = Cli::try_parse_from([
+            "winwright",
+            "--json",
+            "ocr",
+            "--hwnd",
+            "0x1234",
+            "--find",
+            "Submit",
+        ])
+        .unwrap();
+        assert!(cli.json);
+        let Some(Command::Ocr(o)) = cli.command else {
+            panic!()
+        };
+        assert_eq!(o.find.as_deref(), Some("Submit"));
+        assert!(matches!(
+            o.target().unwrap(),
+            winwright_contracts::capture::ScreenshotTarget::Window(s) if s.hwnd == Some(0x1234)
+        ));
     }
 }
 
@@ -820,6 +871,52 @@ impl ScreenshotArgs {
             quality: Some(self.quality),
             fit: false,
             marks: false,
+        })
+    }
+}
+
+#[derive(Args)]
+pub struct OcrArgs {
+    #[command(flatten)]
+    pub scope: ScopeArgs,
+    /// Monitor index.
+    #[arg(long, conflicts_with_all = ["window", "process", "hwnd", "region", "desktop"])]
+    pub monitor: Option<u32>,
+    /// Physical desktop region X,Y,WIDTH,HEIGHT.
+    #[arg(
+        long,
+        value_parser = parse_region,
+        allow_hyphen_values = true,
+        conflicts_with_all = ["window", "process", "hwnd", "desktop"]
+    )]
+    pub region: Option<winwright_contracts::geometry::PhysicalRect>,
+    /// Every monitor composed into one image.
+    #[arg(long, conflicts_with_all = ["window", "process", "hwnd"])]
+    pub desktop: bool,
+    /// Return only matching words/lines (case-insensitive) with click screen coordinates.
+    #[arg(long)]
+    pub find: Option<String>,
+}
+
+impl OcrArgs {
+    pub fn target(&self) -> WinwrightResult<winwright_contracts::capture::ScreenshotTarget> {
+        use winwright_contracts::capture::ScreenshotTarget;
+        if self.scope.all_windows {
+            return Err(WinwrightError::invalid(
+                "ocr takes one window; use --desktop for every monitor",
+            ));
+        }
+        let selector = self.scope.selector();
+        Ok(if let Some(m) = self.monitor {
+            ScreenshotTarget::Monitor(m)
+        } else if let Some(r) = self.region {
+            ScreenshotTarget::Region(r)
+        } else if self.desktop {
+            ScreenshotTarget::Desktop
+        } else if !selector.is_empty() {
+            ScreenshotTarget::Window(selector)
+        } else {
+            ScreenshotTarget::Active
         })
     }
 }

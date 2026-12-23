@@ -174,60 +174,90 @@ impl Engine {
         target: &ElementTarget,
         ctx: &OperationContext,
     ) -> WinwrightResult<Resolved> {
+        self.resolve_target_with_offscreen(session, target, false, ctx)
+            .await
+    }
+
+    /// Like [`Self::resolve_target`], optionally retrying with offscreen elements included
+    /// when a visible-only locator finds nothing (for scroll/click on virtualized items).
+    pub(crate) async fn resolve_target_with_offscreen(
+        &self,
+        session: &Session,
+        target: &ElementTarget,
+        allow_offscreen_fallback: bool,
+        ctx: &OperationContext,
+    ) -> WinwrightResult<Resolved> {
         target.validate().map_err(WinwrightError::invalid)?;
         match (&target.reference, &target.locator) {
             (Some(reference), _) => self.resolve_ref(session, reference, ctx).await,
             (None, Some(locator)) => {
-                let compiled = compile(locator)?;
-                let captured = self
-                    .capture_scope(
-                        session,
-                        &target.scope,
-                        search_limits(!locator.visible_only),
-                        ctx,
-                    )
-                    .await?;
-                let roots: Vec<&UiNode> = captured.trees.iter().map(|(t, _)| &t.root).collect();
-                let matches = find_matches(&compiled, &roots);
-                match resolve_one(&matches, compiled.nth) {
-                    Resolution::One(i) => {
-                        let (recorded, release) =
-                            self.record_matches(session, &[&matches[i]], &captured.trees);
-                        self.release(release).await;
-                        let number = recorded[0].0;
-                        Ok(Resolved {
-                            reference: format_element_ref(number),
-                            key: matches[i].node.key,
-                            props: matches[i].node.props.clone(),
-                            window: window_of(&matches[i], &captured.trees),
-                        })
-                    }
-                    Resolution::NotFound => {
-                        let mut keys = Vec::new();
-                        for (t, _) in &captured.trees {
-                            all_keys(&t.root, &mut keys);
-                        }
-                        self.release(keys).await;
-                        Err(WinwrightError::ElementNotFound {
-                            locator: compiled.description,
-                        })
-                    }
-                    Resolution::Ambiguous(indices) => {
-                        let tied: Vec<&Match> = indices.iter().map(|&i| &matches[i]).collect();
-                        let (recorded, release) =
-                            self.record_matches(session, &tied, &captured.trees);
-                        self.release(release).await;
-                        Err(WinwrightError::ElementAmbiguous {
-                            locator: compiled.description,
-                            matches: recorded
-                                .iter()
-                                .map(|(n, path)| format!("{} {path}", format_element_ref(*n)))
-                                .collect(),
-                        })
-                    }
+                let first = self
+                    .resolve_locator(session, &target.scope, locator, ctx)
+                    .await;
+                if matches!(first, Err(WinwrightError::ElementNotFound { .. }))
+                    && allow_offscreen_fallback
+                    && locator.visible_only
+                {
+                    let mut widened = locator.clone();
+                    widened.visible_only = false;
+                    return self
+                        .resolve_locator(session, &target.scope, &widened, ctx)
+                        .await;
                 }
+                first
             }
             (None, None) => unreachable!("validated above"),
+        }
+    }
+
+    async fn resolve_locator(
+        &self,
+        session: &Session,
+        scope: &winwright_contracts::snapshot::SnapshotTarget,
+        locator: &winwright_contracts::locator::ElementLocator,
+        ctx: &OperationContext,
+    ) -> WinwrightResult<Resolved> {
+        let compiled = compile(locator)?;
+        let captured = self
+            .capture_scope(session, scope, search_limits(!locator.visible_only), ctx)
+            .await?;
+        let roots: Vec<&UiNode> = captured.trees.iter().map(|(t, _)| &t.root).collect();
+        let matches = find_matches(&compiled, &roots);
+        match resolve_one(&matches, compiled.nth) {
+            Resolution::One(i) => {
+                let (recorded, release) =
+                    self.record_matches(session, &[&matches[i]], &captured.trees);
+                self.release(release).await;
+                let number = recorded[0].0;
+                Ok(Resolved {
+                    reference: format_element_ref(number),
+                    key: matches[i].node.key,
+                    props: matches[i].node.props.clone(),
+                    window: window_of(&matches[i], &captured.trees),
+                })
+            }
+            Resolution::NotFound => {
+                let mut keys = Vec::new();
+                for (t, _) in &captured.trees {
+                    all_keys(&t.root, &mut keys);
+                }
+                self.release(keys).await;
+                Err(WinwrightError::ElementNotFound {
+                    locator: compiled.description,
+                })
+            }
+            Resolution::Ambiguous(indices) => {
+                let tied: Vec<&Match> = indices.iter().map(|&i| &matches[i]).collect();
+                let (recorded, release) = self.record_matches(session, &tied, &captured.trees);
+                self.release(release).await;
+                Err(WinwrightError::ElementAmbiguous {
+                    locator: compiled.description,
+                    matches: recorded
+                        .iter()
+                        .map(|(n, path)| format!("{} {path}", format_element_ref(*n)))
+                        .collect(),
+                })
+            }
         }
     }
 

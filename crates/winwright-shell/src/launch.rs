@@ -192,7 +192,14 @@ pub(crate) fn plan(request: &LaunchRequest) -> WinwrightResult<Plan> {
             }
             // A Store app ("WhatsApp", "Photos"): no program file; activated by its id.
             Some(Named::App(id)) => (Target::App(id), request.args.clone(), None),
-            None => return Err(not_found),
+            None => match crate::shortcut::builtin_target(app) {
+                Some(fallback) => (
+                    classify(fallback, None)?,
+                    request.args.clone(),
+                    request.working_dir.clone(),
+                ),
+                None => return Err(not_found),
+            },
         },
         Err(e) => return Err(e),
     };

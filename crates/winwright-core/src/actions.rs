@@ -81,6 +81,8 @@ fn describe(
         DesktopAction::ScrollAt { .. } => format!("Scroll {on} with the mouse wheel"),
     }
 }
+use winwright_contracts::snapshot::SnapshotTarget;
+use winwright_contracts::window::WindowInfo;
 use winwright_contracts::{WinwrightError, WinwrightResult};
 use winwright_security::{
     classify_activation, classify_submit, command_capability, console_capability, is_affirmative,
@@ -106,9 +108,47 @@ fn action_timeout(base: Duration, action: &DesktopAction) -> Duration {
     (base + PER_CHAR * u32::try_from(chars).unwrap_or(u32::MAX)).min(MAX.max(base))
 }
 
-const SETTLE: Duration = Duration::from_millis(600);
-const SETTLE_POLL: Duration = Duration::from_millis(60);
+const SETTLE: Duration = Duration::from_millis(350);
+const SETTLE_POLL: Duration = Duration::from_millis(25);
 const MAX_TEXT_CHARS: usize = 10_000;
+
+/// Benign OS window-management chords (snap / maximize / minimize).
+fn is_benign_win_chord(keys: &[Key]) -> bool {
+    matches!(
+        keys,
+        [Key::Win, Key::Left | Key::Right | Key::Up | Key::Down]
+    )
+}
+
+/// Office/Ribbon keytip popups (e.g. `NetUIHWND`, `"O\u{200c}"`, tiny owned tooltips) that
+/// should not pollute `opened_windows` / `closed_windows`.
+fn is_transient_keytip(w: &WindowInfo) -> bool {
+    if w.class_name.eq_ignore_ascii_case("NetUIHWND")
+        || w.class_name.to_ascii_lowercase().starts_with("netui")
+    {
+        return true;
+    }
+    let has_zw = w.title.chars().any(|c| {
+        matches!(
+            c,
+            '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}'
+        )
+    });
+    if has_zw {
+        let visible_len = winwright_contracts::window::normalize_title(&w.title)
+            .chars()
+            .count();
+        if visible_len <= 2 {
+            return true;
+        }
+    }
+    !w.minimized
+        && w.owner_hwnd.is_some()
+        && w.bounds.width() > 0
+        && w.bounds.width() <= 60
+        && w.bounds.height() > 0
+        && w.bounds.height() <= 40
+}
 
 /// Outcome of one dispatch before window/focus evidence is attached.
 struct Step {
@@ -314,7 +354,37 @@ fn keystrokes(text: &str) -> Vec<&str> {
 
 /// `\r\n` and `\r` (how rich edit controls store line breaks) as `\n`.
 fn line_breaks_as_newlines(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n")
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\u{00A0}', " ")
+}
+
+/// Computes a click point guaranteed to fall inside the intersection of `bounds` with all
+/// supplied `visible_areas` (virtual screen and/or window bounds). Returns `None` if the
+/// element has no visible intersection at all.
+fn visible_click_point(
+    candidate: Option<PhysicalPoint>,
+    bounds: Option<PhysicalRect>,
+    visible_areas: &[PhysicalRect],
+) -> Option<PhysicalPoint> {
+    let mut visible = bounds;
+    for area in visible_areas.iter().filter(|a| !a.is_empty()) {
+        if let Some(current) = visible {
+            visible = current.intersection(area);
+            visible?;
+        } else {
+            visible = Some(*area);
+        }
+    }
+    if let Some(p) = candidate
+        && (visible.is_none() || visible.is_some_and(|v| v.contains(p)))
+    {
+        return Some(p);
+    }
+    if let Some(v) = visible {
+        return Some(v.center());
+    }
+    candidate.or_else(|| bounds.map(|b| b.center()))
 }
 
 /// Checks whether a point hit landed on `target` or one of its descendants. When `runtime_id`
@@ -495,13 +565,16 @@ impl Engine {
             })
     }
 
-    /// Top-level windows, without Winwright's own (its overlays are not the app's windows).
+    /// Top-level windows, without Winwright's own or Office/Ribbon keytip popups.
     fn window_set(&self) -> WindowSet {
         self.windows
             .list_windows()
             .map(|ws| {
                 ws.into_iter()
-                    .filter(|w| !w.process_name.eq_ignore_ascii_case("winwright.exe"))
+                    .filter(|w| {
+                        !w.process_name.eq_ignore_ascii_case("winwright.exe")
+                            && !is_transient_keytip(w)
+                    })
                     .map(|w| (w.hwnd, window_label(&w.title, &w.process_name)))
                     .collect()
             })
@@ -741,12 +814,14 @@ impl Engine {
                 let has = |key| keys.contains(&key);
                 // Win chords open Run, the Start search and system menus, which start anything;
                 // Ctrl+Enter and Alt+Enter send in most mail and chat apps, whatever has focus.
-                let mut risk =
-                    if has(Key::Win) || (has(Key::Enter) && (has(Key::Ctrl) || has(Key::Alt))) {
-                        ActionRisk::Sensitive
-                    } else {
-                        ActionRisk::Normal
-                    };
+                // Benign snap/maximize/minimize chords (Win+Arrow) remain Normal.
+                let mut risk = if (has(Key::Win) && !is_benign_win_chord(keys))
+                    || (has(Key::Enter) && (has(Key::Ctrl) || has(Key::Alt)))
+                {
+                    ActionRisk::Sensitive
+                } else {
+                    ActionRisk::Normal
+                };
                 if has(Key::Enter) {
                     risk = risk.max(enter_risk(receiver));
                 }
@@ -926,8 +1001,41 @@ impl Engine {
         let ctx = session.operation(action_timeout(self.timeout(), &action))?;
         // Mouse input at a point acts on whatever is there: that element is the target.
         let mut pointer = None;
+        let mut target_window: Option<WindowInfo> = None;
         let resolved = match action.target() {
-            Some(t) => Some(self.resolve_target(session, t, &ctx).await?),
+            Some(t)
+                if t.reference.is_none()
+                    && t.locator.is_none()
+                    && matches!(t.scope, SnapshotTarget::Window(_)) =>
+            {
+                let SnapshotTarget::Window(sel) = &t.scope else {
+                    unreachable!()
+                };
+                let w = self.find_window(sel)?;
+                let label = window_label(&w.title, &w.process_name);
+                self.guard_self(w.process_id, &label)?;
+                if self.windows.is_more_privileged(w.process_id) {
+                    return Err(WinwrightError::UipiBlocked { target: label });
+                }
+                target_window = Some(w);
+                None
+            }
+            Some(t) => Some(
+                self.resolve_target_with_offscreen(
+                    session,
+                    t,
+                    matches!(
+                        action,
+                        DesktopAction::ScrollIntoView { .. }
+                            | DesktopAction::Click { .. }
+                            | DesktopAction::Select { .. }
+                            | DesktopAction::Focus { .. }
+                            | DesktopAction::Scroll { .. }
+                    ),
+                    &ctx,
+                )
+                .await?,
+            ),
             None if !action.points().is_empty() => {
                 let (hit, at) = self
                     .resolve_pointer(session, &action.points(), &ctx)
@@ -972,6 +1080,7 @@ impl Engine {
             });
         }
         if resolved.is_none()
+            && target_window.is_none()
             && matches!(
                 action,
                 DesktopAction::Press { .. } | DesktopAction::TypeText { .. }
@@ -1025,7 +1134,22 @@ impl Engine {
         let dialog = self
             .dialog_risk(&action, resolved.as_ref(), focused.as_ref(), &ctx)
             .await;
-        let proposed = self.proposed(&action, resolved.as_ref(), focused.as_ref(), dialog);
+        let mut proposed = self.proposed(&action, resolved.as_ref(), focused.as_ref(), dialog);
+        if let Some(w) = &target_window {
+            proposed.target = Some(TargetSummary {
+                process: (!w.process_name.is_empty()).then(|| w.process_name.clone()),
+                window: Some(w.title.clone()),
+                role: Some("Window".into()),
+                name: None,
+            });
+            if matches!(
+                &action,
+                DesktopAction::Press { keys, .. } if keys.contains(&Key::Enter)
+            ) && let Some(cap) = console_capability(&w.process_name)
+            {
+                proposed.capability = stricter(proposed.capability, cap);
+            }
+        }
         *audit_target = proposed.target.clone();
         let summary = describe(&action, resolved.as_ref(), focused.as_ref());
         *confirmed = self
@@ -1068,6 +1192,18 @@ impl Engine {
         };
 
         let r = resolved.as_ref();
+        // Snapshot readable display/result text for small controls like Calculator before Invoke.
+        let before_display = match (&action, r) {
+            (DesktopAction::Click { .. }, Some(r))
+                if r.props.role == ControlRole::Button
+                    && r.props.has_pattern(UiPattern::Invoke)
+                    && r.window.is_some() =>
+            {
+                self.window_display_text(r.window.expect("checked"), &ctx)
+                    .await
+            }
+            _ => None,
+        };
         let at = |i: usize| pointer.as_ref().expect("mouse actions have points").points[i];
         let mut step = match &action {
             DesktopAction::Click {
@@ -1084,7 +1220,12 @@ impl Engine {
                 self.fill(r.expect("fill has a target"), text, *clear, &ctx)
                     .await?
             }
-            DesktopAction::TypeText { text, .. } => self.type_text(r, text, &ctx).await?,
+            DesktopAction::TypeText { text, .. } => {
+                if let Some(w) = &target_window {
+                    self.ensure_window_foreground(w).await?;
+                }
+                self.type_text(r, text, &ctx).await?
+            }
             DesktopAction::Focus { .. } => self.focus(r.expect("target"), &ctx).await?,
             DesktopAction::Select { option, .. } => {
                 self.select(session, r.expect("target"), option.as_deref(), &ctx)
@@ -1110,7 +1251,12 @@ impl Engine {
             DesktopAction::ScrollIntoView { .. } => {
                 self.scroll_into_view(r.expect("target"), &ctx).await?
             }
-            DesktopAction::Press { keys, .. } => self.press(r, keys, &ctx).await?,
+            DesktopAction::Press { keys, .. } => {
+                if let Some(w) = &target_window {
+                    self.ensure_window_foreground(w).await?;
+                }
+                self.press(r, keys, &ctx).await?
+            }
             DesktopAction::ReadText { max_chars, .. } => {
                 self.read_text(r.expect("target"), *max_chars, &ctx).await?
             }
@@ -1151,11 +1297,13 @@ impl Engine {
             verified: step.verified,
             method: step.method,
             // A position says the action went by coordinates, not by a UI element.
-            target: match (r, &pointer) {
-                (Some(r), Some(p)) => {
+            target: match (r, &pointer, &target_window) {
+                (Some(r), Some(p), _) => {
                     format!("{} at {},{}", r.label(), p.points[0].x, p.points[0].y)
                 }
-                (r, _) => r.map(Resolved::label).unwrap_or_default(),
+                (Some(r), _, _) => r.label(),
+                (None, _, Some(w)) => format!("Window {}", window_label(&w.title, &w.process_name)),
+                (None, _, None) => String::new(),
             },
             reference: r.map(|r| r.reference.clone()),
             duration_ms: 0,
@@ -1179,6 +1327,16 @@ impl Engine {
                     | ActionMethod::PhysicalDrag
             );
         if mutating {
+            if evidence_based
+                && !step.verified
+                && let (Some(before), Some(hwnd)) = (&before_display, r.and_then(|r| r.window))
+            {
+                let after = self.window_display_text(hwnd, &ctx).await;
+                if after.as_deref().is_some_and(|a| a != before) {
+                    step.verified = true;
+                    result.verified = true;
+                }
+            }
             if evidence_based && !step.verified {
                 let (mut seen, after) = self
                     .settle(r, step.baseline.as_ref(), &before_windows, &ctx)
@@ -1291,11 +1449,21 @@ impl Engine {
             .as_ref()
             .and_then(|p| p.bounds)
             .or(r.props.bounds);
-        let point = outcome
-            .point
-            .or_else(|| bounds.map(|b| b.center()))
-            .ok_or_else(|| WinwrightError::InputFailed {
-                reason: format!("{} has no clickable point or bounds", r.label()),
+        let mut visible_areas = Vec::new();
+        if let Some(screen) = self.windows.virtual_screen() {
+            visible_areas.push(screen);
+        }
+        if let Some(hwnd) = r.window
+            && let Ok(Some(w)) = self.windows.window(hwnd)
+            && !w.minimized
+        {
+            visible_areas.push(w.bounds);
+        }
+        let point =
+            visible_click_point(outcome.point, bounds, &visible_areas).ok_or_else(|| {
+                WinwrightError::InputFailed {
+                    reason: format!("{} is off-screen (no visible area to click)", r.label()),
+                }
             })?;
         // Revalidate: the element at that point must be the target or inside it.
         let hit = self.uia.inspect(InspectTarget::Point(point), ctx).await?;
@@ -1318,6 +1486,78 @@ impl Engine {
         ))
     }
 
+    /// Ensures `w` (or another window of its process) is foreground before sending keyboard
+    /// input, never silently typing into the wrong app.
+    async fn ensure_window_foreground(&self, w: &WindowInfo) -> WinwrightResult<()> {
+        let matches_target = |fg: Option<&WindowInfo>| {
+            fg.is_some_and(|f| {
+                f.hwnd == w.hwnd || (w.process_id != 0 && f.process_id == w.process_id)
+            })
+        };
+        if matches_target(self.windows.foreground_window()?.as_ref()) {
+            return Ok(());
+        }
+        self.focus_window_off_thread(w.hwnd).await?;
+        let fg = self.windows.foreground_window()?;
+        if matches_target(fg.as_ref()) {
+            Ok(())
+        } else {
+            Err(WinwrightError::WindowNotFocused {
+                window: window_label(&w.title, &w.process_name),
+            })
+        }
+    }
+
+    /// Lightweight snapshot of readable display/result text in `hwnd` (e.g. Calculator's
+    /// `CalculatorResults` text) used to verify `InvokePattern` clicks whose button itself
+    /// does not change state.
+    async fn window_display_text(&self, hwnd: u64, ctx: &OperationContext) -> Option<String> {
+        let tree = self
+            .uia
+            .capture_tree(
+                UiTreeRequest {
+                    root: TreeRoot::Window(hwnd),
+                    max_depth: 5,
+                    max_nodes: 80,
+                    max_children: 30,
+                    include_offscreen: false,
+                },
+                ctx,
+            )
+            .await
+            .ok()?;
+        let mut keys = Vec::new();
+        let mut calc = None;
+        let mut texts = Vec::new();
+        fn walk(
+            n: &UiNode,
+            keys: &mut Vec<winwright_contracts::backend::ElementKey>,
+            calc: &mut Option<String>,
+            texts: &mut Vec<String>,
+        ) {
+            keys.push(n.key);
+            if n.props.automation_id == "CalculatorResults" && !n.props.name.is_empty() {
+                *calc = Some(n.props.name.clone());
+            } else if matches!(n.props.role, ControlRole::Text)
+                && !n.props.name.is_empty()
+                && texts.len() < 16
+            {
+                texts.push(n.props.name.clone());
+            } else if matches!(n.props.role, ControlRole::Edit)
+                && let Some(v) = n.props.value.as_deref().filter(|v| !v.is_empty())
+                && texts.len() < 16
+            {
+                texts.push(v.to_owned());
+            }
+            for c in &n.children {
+                walk(c, keys, calc, texts);
+            }
+        }
+        walk(&tree.root, &mut keys, &mut calc, &mut texts);
+        self.release(keys).await;
+        calc.or_else(|| (!texts.is_empty()).then(|| texts.join("\n")))
+    }
+
     async fn physical_click(
         &self,
         r: &Resolved,
@@ -1325,6 +1565,12 @@ impl Engine {
         count: u32,
         ctx: &OperationContext,
     ) -> WinwrightResult<Step> {
+        if button == MouseButton::Right
+            && let Some(w) = r.window
+            && self.windows.foreground_window()?.map(|f| f.hwnd) != Some(w)
+        {
+            let _ = self.focus_window_off_thread(w).await;
+        }
         let input = self.input()?;
         let (point, before) = self.physical_point(r, ctx).await?;
         input.click(point, button, count, ctx).await?;
@@ -1350,6 +1596,9 @@ impl Engine {
         }
         if force_physical || button != MouseButton::Left || count != 1 {
             return self.physical_click(r, button, count, ctx).await;
+        }
+        if r.props.offscreen && r.props.has_pattern(UiPattern::ScrollItem) {
+            let _ = self.pattern(r, UiPatternAction::ScrollIntoView, ctx).await;
         }
         let p = &r.props;
         if p.has_pattern(UiPattern::Invoke) {
@@ -1459,10 +1708,10 @@ impl Engine {
 
     /// Focuses the target and returns its state with focus.
     async fn focus_target(&self, r: &Resolved, ctx: &OperationContext) -> WinwrightResult<UiProps> {
-        if let Some(w) = r.window
-            && self.windows.foreground_window()?.map(|f| f.hwnd) != Some(w)
+        if let Some(hwnd) = r.window
+            && let Some(w) = self.windows.window(hwnd)?
         {
-            let _ = self.focus_window_off_thread(w).await;
+            self.ensure_window_foreground(&w).await?;
         }
         let out = self.pattern(r, UiPatternAction::SetFocus, ctx).await?;
         if let Some(after) = out.props_after.filter(|a| a.focused) {
@@ -1488,9 +1737,13 @@ impl Engine {
         if clear {
             input.press_keys(&[Key::Ctrl, Key::Char('a')], ctx).await?;
             input.press_keys(&[Key::Delete], ctx).await?;
+        } else if r.props.value.is_none() && r.props.has_pattern(UiPattern::Text) {
+            // Contenteditable/document editors often place the caret at the start on focus.
+            input.press_keys(&[Key::Ctrl, Key::End], ctx).await?;
         }
-        let stalled = match self.watched_text(r, ctx).await {
-            Some(before) => self.type_watching(r, &before, text, ctx).await?,
+        let watched_before = self.watched_text(r, ctx).await;
+        let stalled = match watched_before.as_deref() {
+            Some(before) => self.type_watching(r, before, text, ctx).await?,
             None => {
                 input.type_text(text, ctx).await?;
                 None
@@ -1520,6 +1773,15 @@ impl Engine {
                 let expect = Expect::ExactValue(wanted);
                 step.verified = expect.met(&after);
                 step.expect = Some(expect);
+            } else if let Some(before) = watched_before.as_deref()
+                && let Some(now) = self.document_text(r, ctx).await
+            {
+                // Documents (Notepad, contenteditable) expose TextPattern rather than ValuePattern.
+                step.verified = if clear {
+                    line_breaks_as_newlines(&now) == line_breaks_as_newlines(&wanted)
+                } else {
+                    arrived(before, &now, text)
+                };
             }
             step.after = Some(after);
         }
@@ -1547,6 +1809,14 @@ impl Engine {
             Some(r) => self.watched_text(r, ctx).await,
             None => None,
         };
+        // Contenteditable / document controls often leave the caret at offset 0 after SetFocus.
+        if let Some(r) = r
+            && r.props.value.is_none()
+            && r.props.has_pattern(UiPattern::Text)
+            && watched_before.as_deref().is_some_and(|s| !s.is_empty())
+        {
+            input.press_keys(&[Key::Ctrl, Key::End], ctx).await?;
+        }
         let stalled = match (r, watched_before.as_deref()) {
             (Some(r), Some(before)) => self.type_watching(r, before, text, ctx).await?,
             _ => {
@@ -1972,7 +2242,9 @@ impl Engine {
     /// A mouse point in screen pixels. One relative to a window must fall inside it.
     pub(crate) fn screen_point(&self, p: &ScreenPoint) -> WinwrightResult<PhysicalPoint> {
         let Some(selector) = &p.window else {
-            return Ok(PhysicalPoint { x: p.x, y: p.y });
+            let point = PhysicalPoint { x: p.x, y: p.y };
+            self.validate_virtual_point(point)?;
+            return Ok(point);
         };
         let bounds = self.find_window(selector)?.bounds;
         let point = PhysicalPoint {
@@ -2090,6 +2362,13 @@ impl Engine {
         if was_collapsed {
             // Many combo boxes only materialize their items while open.
             let _ = self.pattern(r, UiPatternAction::Expand, ctx).await;
+            if self.input.is_some()
+                && let Ok(after) = self.uia.refresh(r.key, ctx).await
+                && after.expand_state == Some(ExpandState::Collapsed)
+            {
+                // HTML <select> and custom combos sometimes ignore UIA Expand; click to open.
+                let _ = self.physical_click(r, MouseButton::Left, 1, ctx).await;
+            }
         }
         let chosen = self.choose_option(session, r, option, is_combo, ctx).await;
         // Success or not, a drop-down this action opened does not stay open.
@@ -2149,10 +2428,23 @@ impl Engine {
                     step.verified = selected;
                     return Ok((step, item.props.name.trim().to_owned()));
                 }
+                let item_point = item.props.bounds.map(|b| b.center());
                 let (action, method) = if item.props.has_pattern(UiPattern::SelectionItem) {
                     (UiPatternAction::Select, ActionMethod::SelectionItemPattern)
                 } else if item.props.has_pattern(UiPattern::Invoke) {
                     (UiPatternAction::Invoke, ActionMethod::InvokePattern)
+                } else if is_combo && self.input.is_some() {
+                    let pt = item_point.ok_or_else(|| WinwrightError::UnsupportedPattern {
+                        element: item.label(),
+                        pattern: "SelectionItem/Invoke".into(),
+                    })?;
+                    let expected = item.props.name.trim().to_owned();
+                    self.release(vec![item.key]).await;
+                    self.input()?.click(pt, MouseButton::Left, 1, ctx).await?;
+                    let mut step = Step::new(ActionMethod::PhysicalClick);
+                    step.warnings
+                        .push("clicked combo option directly (no SelectionItem/Invoke)".into());
+                    return Ok((step, expected));
                 } else {
                     self.release(vec![item.key]).await;
                     return Err(WinwrightError::UnsupportedPattern {
@@ -2160,6 +2452,7 @@ impl Engine {
                         pattern: "SelectionItem/Invoke".into(),
                     });
                 };
+                let expected = item.props.name.trim().to_owned();
                 let out = self.pattern(&item, action, ctx).await;
                 self.release(vec![item.key]).await;
                 let out = out?;
@@ -2171,7 +2464,23 @@ impl Engine {
                         .props_after
                         .as_ref()
                         .is_some_and(|a| a.selected == Some(true));
-                (step, item.props.name.trim().to_owned())
+                // HTML <select> and Win32 Font dialog comboboxes often ignore UIA Select alone;
+                // fall back to clicking the option element when the combo value did not update.
+                if is_combo
+                    && let Some(pt) = item_point
+                    && let Some(input) = self.input.as_deref()
+                    && let Ok(now) = self.uia.refresh(r.key, ctx).await
+                    && !now
+                        .value
+                        .as_deref()
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case(&expected))
+                    && now.expand_state != Some(ExpandState::Collapsed)
+                {
+                    let _ = input.click(pt, MouseButton::Left, 1, ctx).await;
+                    step.warnings
+                        .push("clicked combo option to commit selection".into());
+                }
+                (step, expected)
             }
             Err(WinwrightError::ElementNotFound { .. })
                 if r.props.has_pattern(UiPattern::Value)
@@ -2659,5 +2968,74 @@ mod tests {
             std::slice::from_ref(&target)
         ));
         assert!(!hit_matches_target(&target, bounds, &other, &[]));
+    }
+
+    #[test]
+    fn benign_win_arrow_chords_are_allowed_without_weakening_sensitive_ones() {
+        for arrow in [Key::Left, Key::Right, Key::Up, Key::Down] {
+            assert!(is_benign_win_chord(&[Key::Win, arrow]), "{arrow:?}");
+        }
+        assert!(!is_benign_win_chord(&[Key::Win]));
+        assert!(!is_benign_win_chord(&[Key::Win, Key::Char('r')]));
+        assert!(!is_benign_win_chord(&[Key::Win, Key::Char('x')]));
+        assert!(!is_benign_win_chord(&[Key::Win, Key::Shift, Key::Left]));
+    }
+
+    #[test]
+    fn ribbon_keytip_popups_are_filtered_from_window_diffs() {
+        let base = |title: &str, class_name: &str| WindowInfo {
+            hwnd: 1,
+            title: title.into(),
+            class_name: class_name.into(),
+            process_id: 1,
+            process_name: "WINWORD.EXE".into(),
+            bounds: PhysicalRect::new(0, 0, 200, 100),
+            minimized: false,
+            maximized: false,
+            foreground: false,
+            topmost: false,
+            owner_hwnd: None,
+        };
+        assert!(is_transient_keytip(&base("KeyTip", "NetUIHWND")));
+        assert!(is_transient_keytip(&base("O\u{200c}", "HwndWrapper")));
+        assert!(is_transient_keytip(&base("V\u{200c}", "Other")));
+        let mut tiny = base("x", "Popup");
+        tiny.owner_hwnd = Some(99);
+        tiny.bounds = PhysicalRect::new(0, 0, 24, 24);
+        assert!(is_transient_keytip(&tiny));
+        assert!(!is_transient_keytip(&base("Document1 - Word", "OpusApp")));
+        assert!(!is_transient_keytip(&base(
+            "New tab - Microsoft\u{200b} Edge",
+            "Chrome_WidgetWin_1"
+        )));
+    }
+
+    #[test]
+    fn contenteditable_nbsp_matches_space() {
+        assert!(arrived("", "hello\u{00a0}world", "hello world"));
+        assert!(Expect::ExactValue("a b".into()).met(&UiProps {
+            value: Some("a\u{00a0}b".into()),
+            ..UiProps::default()
+        }));
+    }
+
+    #[test]
+    fn partially_offscreen_click_targets_visible_intersection() {
+        let screen = PhysicalRect::new(0, 0, 1920, 1080);
+        // Right half extends off-screen; raw center (1930, 120) is outside screen.
+        let half_off = PhysicalRect::new(1880, 100, 1980, 140);
+        assert_eq!(
+            visible_click_point(Some(half_off.center()), Some(half_off), &[screen]),
+            Some(PhysicalPoint { x: 1900, y: 120 })
+        );
+        // Entirely off-screen returns None.
+        let gone = PhysicalRect::new(2000, 100, 2100, 140);
+        assert_eq!(visible_click_point(None, Some(gone), &[screen]), None);
+        // Candidate already inside visible intersection is preserved (e.g. Name cell).
+        let name_pt = PhysicalPoint { x: 1890, y: 120 };
+        assert_eq!(
+            visible_click_point(Some(name_pt), Some(half_off), &[screen]),
+            Some(name_pt)
+        );
     }
 }

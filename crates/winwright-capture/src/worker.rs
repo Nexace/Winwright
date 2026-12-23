@@ -214,7 +214,18 @@ impl Worker {
     fn window(&mut self, hwnd: u64, deadline: &Deadline) -> WinwrightResult<(Bgra, PhysicalPoint)> {
         let handle = window::capturable(hwnd)?;
         let bounds = window::frame_bounds(handle);
-        let image = self.grab(Source::Window(handle.0 as usize), bounds, None, deadline)?;
+        let image = match self.grab(Source::Window(handle.0 as usize), bounds, None, deadline) {
+            Ok(image) => image,
+            Err(WinwrightError::Cancelled) => return Err(WinwrightError::Cancelled),
+            Err(e) => {
+                tracing::debug!(
+                    %e,
+                    hwnd,
+                    "WGC window capture failed; falling back to PrintWindow/BitBlt"
+                );
+                window::gdi_capture(handle, bounds)?
+            }
+        };
         Ok((image, top_left(&bounds)))
     }
 

@@ -53,6 +53,8 @@ use crate::plan::{Held, RawInput};
 
 /// Pause between positioning the pointer and pressing, so the target sees the hover first.
 const SETTLE: Duration = Duration::from_millis(15);
+/// Hold time for a single right-click so shell list views open the context menu reliably.
+const RIGHT_CLICK_HOLD: Duration = Duration::from_millis(30);
 /// How long a chord stays down, so apps that poll key state still observe it.
 const CHORD_HOLD: Duration = Duration::from_millis(20);
 /// Pause between `type_text` batches, letting the target drain its input queue.
@@ -353,6 +355,16 @@ impl<P: Platform> Engine<P> {
         tracing::debug!(?button, count, "click");
         seq.send(&[target])?;
         seq.pause(SETTLE).await?;
+        if button == MouseButton::Right && count == 1 {
+            // Explorer selects a row on a zero-duration right down+up pair without opening the
+            // context menu; keep down and up separated across a short hold.
+            seq.send(&[RawInput::Button { button, down: true }])?;
+            seq.pause(RIGHT_CLICK_HOLD).await?;
+            return seq.send(&[RawInput::Button {
+                button,
+                down: false,
+            }]);
+        }
         seq.send(&presses)
     }
 
@@ -701,6 +713,31 @@ mod tests {
             [
                 vec![plan::plan_move(pt(-5, 7), virt).unwrap()],
                 vec![LEFT_DOWN, LEFT_UP, LEFT_DOWN, LEFT_UP],
+            ]
+        );
+        assert!(held(&engine).is_empty());
+    }
+
+    #[tokio::test]
+    async fn single_right_click_separates_move_down_and_up() {
+        let engine = engine();
+        engine
+            .click(pt(10, 20), MouseButton::Right, 1, &long_ctx())
+            .await
+            .unwrap();
+        let virt = engine.platform.virt;
+        assert_eq!(
+            batches(&engine),
+            [
+                vec![plan::plan_move(pt(10, 20), virt).unwrap()],
+                vec![RawInput::Button {
+                    button: MouseButton::Right,
+                    down: true,
+                }],
+                vec![RawInput::Button {
+                    button: MouseButton::Right,
+                    down: false,
+                }],
             ]
         );
         assert!(held(&engine).is_empty());

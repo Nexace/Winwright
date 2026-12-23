@@ -90,6 +90,8 @@ struct State {
     executed: Vec<String>,
     captured_roots: Vec<TreeRoot>,
     privileged: bool,
+    /// Optional virtual screen bounds returned by `WindowBackend::virtual_screen`.
+    virtual_screen: Option<PhysicalRect>,
     /// Pattern calls cannot re-read the element (`props_after` is `None`).
     blind: bool,
     /// Toggle calls are accepted but the state does not change (yet).
@@ -175,6 +177,7 @@ impl Fake {
                 executed: Vec::new(),
                 captured_roots: Vec::new(),
                 privileged: false,
+                virtual_screen: None,
                 blind: false,
                 inert_toggle: false,
                 stale_readback: false,
@@ -303,6 +306,9 @@ impl WindowBackend for Fake {
             x: 12 * 20 + 5,
             y: 5,
         })
+    }
+    fn virtual_screen(&self) -> Option<PhysicalRect> {
+        self.s().virtual_screen
     }
     fn process_name(&self, pid: u32) -> String {
         match pid {
@@ -3045,6 +3051,98 @@ async fn failed_memory_save_keeps_recorded_tools_for_retry() {
     let saved = memory.saved.lock().unwrap();
     assert_eq!(saved.len(), 1);
     assert_eq!(saved[0].tools, ["winwright desktop_click"]);
+}
+
+#[tokio::test]
+async fn failed_tool_calls_are_not_recorded_in_memory_workflow() {
+    let fake = Fake::new();
+    let memory = Arc::new(FakeMemory::default());
+    let engine = engine(&fake).with_memory(memory.clone());
+    let session = engine.session(&sid(), "test").unwrap();
+    assert!(
+        engine
+            .execute(&session, click(by("Button", "Does Not Exist")))
+            .await
+            .is_err()
+    );
+    engine
+        .execute(&session, click(by("Button", "Target")))
+        .await
+        .unwrap();
+    engine
+        .memory_save(&session, save_request("Mixed"), None)
+        .await
+        .unwrap();
+    let saved = memory.saved.lock().unwrap();
+    assert_eq!(saved[0].tools, ["winwright desktop_click"]);
+}
+
+#[tokio::test]
+async fn offscreen_items_can_be_scrolled_and_clicked_by_locator() {
+    let fake = Fake::new();
+    {
+        let mut s = fake.s();
+        let mut item = el(
+            ControlRole::ListItem,
+            "Hidden Row",
+            "",
+            &[UiPattern::SelectionItem, UiPattern::ScrollItem],
+        );
+        item.offscreen = true;
+        s.els.insert(71, item);
+        s.els.get_mut(&1).unwrap().children.push(71);
+    }
+    let engine = engine(&fake);
+    let session = engine.session(&sid(), "test").unwrap();
+    engine
+        .execute(
+            &session,
+            DesktopAction::ScrollIntoView {
+                target: by("ListItem", "Hidden Row"),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!fake.s().els[&71].offscreen);
+    fake.s().els.get_mut(&71).unwrap().offscreen = true;
+    engine
+        .execute(&session, click(by("ListItem", "Hidden Row")))
+        .await
+        .unwrap();
+    assert!(!fake.s().els[&71].offscreen);
+}
+
+#[tokio::test]
+async fn out_of_bounds_inspect_and_mouse_coordinates_are_rejected() {
+    let fake = Fake::new();
+    fake.s().virtual_screen = Some(PhysicalRect::new(-1920, 0, 1920, 1080));
+    let engine = engine(&fake);
+    let session = engine.session(&sid(), "test").unwrap();
+    for bad in [
+        PhysicalPoint { x: -50, y: -50 },
+        PhysicalPoint {
+            x: 99_999,
+            y: 99_999,
+        },
+    ] {
+        let err = engine
+            .inspect(&session, InspectRequest::Point(bad))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code().as_str(), "INVALID_REQUEST", "{bad:?}: {err}");
+        let pt = winwright_contracts::action::ScreenPoint {
+            x: bad.x,
+            y: bad.y,
+            window: None,
+        };
+        let err = engine.screen_point(&pt).unwrap_err();
+        assert_eq!(err.code().as_str(), "INVALID_REQUEST", "{bad:?}: {err}");
+    }
+    let neg_monitor = PhysicalPoint { x: -100, y: 500 };
+    engine
+        .inspect(&session, InspectRequest::Point(neg_monitor))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

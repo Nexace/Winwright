@@ -41,6 +41,10 @@ impl WindowBackend for Win32Windows {
         process::process_name(pid).unwrap_or_default()
     }
 
+    fn virtual_screen(&self) -> Option<PhysicalRect> {
+        windows_enum::virtual_screen()
+    }
+
     fn last_input_ms(&self) -> Option<u64> {
         let mut info = windows::Win32::UI::Input::KeyboardAndMouse::LASTINPUTINFO {
             cbSize: size_of::<windows::Win32::UI::Input::KeyboardAndMouse::LASTINPUTINFO>() as u32,

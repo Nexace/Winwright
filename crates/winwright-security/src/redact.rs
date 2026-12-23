@@ -30,17 +30,30 @@ const SENSITIVE_HINTS: &[&str] = &[
 
 /// The field's own name, its label (a field may have no name, only a `labeled_by` text
 /// beside it), and its help text all count.
+/// Static navigation/action controls (links, buttons, menu/tab/tree items) describe their
+/// destination in help text, not a secret value they hold.
 pub fn is_sensitive(props: &UiProps) -> bool {
     if props.is_password {
         return true;
     }
+    let nav_label = matches!(
+        props.role,
+        ControlRole::Link
+            | ControlRole::Button
+            | ControlRole::MenuItem
+            | ControlRole::TabItem
+            | ControlRole::TreeItem
+            | ControlRole::HeaderItem
+            | ControlRole::SplitButton
+    ) && props.value_read_only != Some(false);
     let lower = |text: &str| normalize(text).replace(['_', '-'], " ").to_lowercase();
     let label = props.labeled_by.as_deref().unwrap_or_default();
+    let help = if nav_label { "" } else { &props.help_text };
     let texts = [
         lower(&props.name),
         lower(&split_camel(&normalize(&props.automation_id))),
         lower(label),
-        lower(&props.help_text),
+        lower(help),
     ];
     if SENSITIVE_HINTS
         .iter()
@@ -194,5 +207,38 @@ mod tests {
         let mut by_pin_id = edit("Code", false, Some("1234"));
         by_pin_id.automation_id = "txtPin".into();
         assert!(is_sensitive(&by_pin_id));
+    }
+
+    #[test]
+    fn navigation_links_with_password_help_text_are_not_redacted() {
+        let user_accounts = UiProps {
+            role: ControlRole::Link,
+            name: "User Accounts".into(),
+            help_text: "Change account type and passwords".into(),
+            patterns: vec![UiPattern::Invoke, UiPattern::Value],
+            value_read_only: Some(true),
+            value: Some("shell:::{60632754-c523-4b62-b45c-4172da012619}".into()),
+            ..Default::default()
+        };
+        assert!(!is_sensitive(&user_accounts));
+        assert_eq!(
+            redacted_value(&user_accounts).as_deref(),
+            Some("shell:::{60632754-c523-4b62-b45c-4172da012619}")
+        );
+
+        let secret_link = UiProps {
+            role: ControlRole::Link,
+            name: "API key".into(),
+            patterns: vec![UiPattern::Value],
+            value_read_only: Some(true),
+            value: Some("sk-secret".into()),
+            ..Default::default()
+        };
+        assert!(is_sensitive(&secret_link));
+        assert_eq!(redacted_value(&secret_link).as_deref(), Some(REDACTED));
+
+        let mut pw_link = user_accounts;
+        pw_link.is_password = true;
+        assert!(is_sensitive(&pw_link));
     }
 }

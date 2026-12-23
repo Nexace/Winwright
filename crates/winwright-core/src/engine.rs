@@ -222,6 +222,38 @@ impl Drop for Confirming<'_> {
     }
 }
 
+/// Explorer's desktop host windows share `explorer.exe` with File Explorer folders.
+fn is_desktop_shell_window(w: &WindowInfo) -> bool {
+    w.process_name.eq_ignore_ascii_case("explorer.exe")
+        && (w.class_name.eq_ignore_ascii_case("Progman")
+            || w.class_name.eq_ignore_ascii_case("WorkerW"))
+}
+
+/// Multi-page shell apps whose titles change as the user switches tabs or pages
+/// (e.g. `"Home - Control Panel"` -> `"System - Control Panel"`).
+fn multi_page_shell_suffix(title: &str) -> Option<&'static str> {
+    let norm = winwright_contracts::window::normalize_title(title);
+    let (_, suffix) = norm.rsplit_once(" - ")?;
+    match suffix {
+        "control panel" => Some("control panel"),
+        "microsoft edge" => Some("microsoft edge"),
+        "google chrome" => Some("google chrome"),
+        "mozilla firefox" => Some("mozilla firefox"),
+        "settings" => Some("settings"),
+        "file explorer" => Some("file explorer"),
+        _ => None,
+    }
+}
+
+/// Formats a window for error messages (includes title and process).
+pub(crate) fn window_error_label(w: &WindowInfo) -> String {
+    if w.process_name.is_empty() {
+        format!("{:?}", w.title)
+    } else {
+        format!("{:?} ({})", w.title, w.process_name)
+    }
+}
+
 impl Engine {
     pub fn new(
         config: Config,
@@ -510,7 +542,7 @@ impl Engine {
         confirmation: bool,
         started: Instant,
     ) {
-        if !tool.starts_with("memory_") {
+        if !tool.starts_with("memory_") && result.is_ok() {
             let mut worked = self.worked.lock().unwrap_or_else(PoisonError::into_inner);
             if worked.len() < 500 {
                 worked.push(tool.to_owned());
@@ -564,6 +596,7 @@ impl Engine {
         if selector.is_empty() {
             return Err(WinwrightError::invalid("window selector is empty"));
         }
+        selector.validate().map_err(WinwrightError::invalid)?;
         if let Some(hwnd) = selector.hwnd {
             return self
                 .windows
@@ -573,18 +606,42 @@ impl Engine {
                     query: selector.describe(),
                 });
         }
-        let mut matches: Vec<WindowInfo> = self
-            .list_windows()?
-            .into_iter()
+        let all = self.list_windows()?;
+        let mut matches: Vec<WindowInfo> = all
+            .iter()
             .filter(|w| selector.matches(w))
+            .cloned()
             .collect();
+        // Tab/page navigation changes the prefix of Edge / Control Panel titles; retry with the
+        // known app suffix when nothing matched the old full title.
+        if matches.is_empty()
+            && let Some(suffix) = selector.title.as_deref().and_then(multi_page_shell_suffix)
+        {
+            let relaxed = WindowSelector {
+                title: Some(suffix.to_owned()),
+                process: selector.process.clone(),
+                hwnd: None,
+            };
+            matches = all.into_iter().filter(|w| relaxed.matches(w)).collect();
+        }
+        // Deprioritize Explorer's Progman/WorkerW desktop shell when File Explorer windows exist.
+        if matches.len() > 1 {
+            let non_shell: Vec<WindowInfo> = matches
+                .iter()
+                .filter(|w| !is_desktop_shell_window(w))
+                .cloned()
+                .collect();
+            if !non_shell.is_empty() {
+                matches = non_shell;
+            }
+        }
         match matches.len() {
             0 => Err(WinwrightError::WindowNotFound {
                 query: selector.describe(),
             }),
             1 => Ok(matches.remove(0)),
             _ => Err(WinwrightError::ElementAmbiguous {
-                locator: format!("window {}", selector.describe()),
+                locator: format!("window {} (use --hwnd to pick one)", selector.describe()),
                 matches: matches
                     .iter()
                     .map(|w| format!("hwnd={:#x} {:?} ({})", w.hwnd, w.title, w.process_name))
@@ -651,7 +708,7 @@ impl Engine {
         ctx: &OperationContext,
     ) -> WinwrightResult<(Vec<(UiTree, Option<u64>)>, Vec<String>)> {
         let tolerant = roots.len() > 1;
-        let mut trees = Vec::with_capacity(roots.len());
+        let mut trees: Vec<(UiTree, Option<u64>)> = Vec::with_capacity(roots.len());
         let mut warnings = Vec::new();
         let mut used = 0u32;
         let started = Instant::now();
@@ -670,6 +727,32 @@ impl Engine {
             };
             match self.uia.capture_tree(request, ctx).await {
                 Ok(tree) => {
+                    // Elevated windows (e.g. Task Manager, regedit) yield an empty UIA tree
+                    // when Winwright runs at lower integrity; surface UIPI_BLOCKED instead.
+                    let empty = tree.root.children.is_empty() && tree.node_count <= 1;
+                    if empty
+                        && let Some(hwnd) = root.window
+                        && let Some(w) = self.windows.window(hwnd).ok().flatten()
+                        && w.process_id != 0
+                        && self.windows.is_more_privileged(w.process_id)
+                    {
+                        self.release(vec![tree.root.key]).await;
+                        if tolerant {
+                            warnings.push(format!(
+                                "skipped elevated window {} (UIPI_BLOCKED)",
+                                window_error_label(&w)
+                            ));
+                            continue;
+                        }
+                        let mut keys = Vec::new();
+                        for (t, _) in &trees {
+                            crate::find::all_keys(&t.root, &mut keys);
+                        }
+                        self.release(keys).await;
+                        return Err(WinwrightError::UipiBlocked {
+                            target: window_error_label(&w),
+                        });
+                    }
                     used += tree.node_count;
                     trees.push((tree, root.window));
                 }
@@ -737,12 +820,21 @@ impl Engine {
         let ctx = session.operation(self.timeout())?;
         let epoch = self.uia.worker_epoch();
         let limits = Limits {
-            max_depth: request.max_depth,
+            // Give raw UIA walk depth headroom so flattened unnamed panes don't hide controls.
+            max_depth: if request.raw_debug {
+                request.max_depth
+            } else {
+                request
+                    .max_depth
+                    .saturating_add(16)
+                    .min(SnapshotRequest::MAX_DEPTH_LIMIT)
+            },
             max_nodes: request
                 .max_nodes
                 .saturating_mul(RAW_NODE_FACTOR)
                 .clamp(request.max_nodes, RAW_NODE_LIMIT.max(request.max_nodes)),
-            max_children: request.max_list_items.saturating_add(30).max(50),
+            // Allow web documents and large containers to capture more than 50 direct children.
+            max_children: request.max_list_items.saturating_mul(10).max(200),
             include_offscreen: request.include_offscreen,
         };
         let Captured {
@@ -827,6 +919,7 @@ impl Engine {
                 generation: format_generation(generation),
                 active_window: active.as_ref().map(|w| WindowSummary {
                     reference: compressor.first_root_ref.clone().unwrap_or_default(),
+                    hwnd: Some(w.hwnd),
                     title: w.title.clone(),
                     process: w.process_name.clone(),
                 }),
@@ -847,6 +940,18 @@ impl Engine {
         Ok(snapshot)
     }
 
+    pub(crate) fn validate_virtual_point(&self, p: PhysicalPoint) -> WinwrightResult<()> {
+        if let Some(screen) = self.windows.virtual_screen()
+            && !screen.contains(p)
+        {
+            return Err(WinwrightError::invalid(format!(
+                "coordinates ({},{}) are outside the virtual screen [{},{},{},{}]",
+                p.x, p.y, screen.left, screen.top, screen.right, screen.bottom
+            )));
+        }
+        Ok(())
+    }
+
     pub async fn inspect(
         &self,
         session: &Session,
@@ -860,7 +965,10 @@ impl Engine {
                 (InspectTarget::Point(self.windows.cursor_position()?), None)
             }
             InspectRequest::Focused => (InspectTarget::Focused, None),
-            InspectRequest::Point(p) => (InspectTarget::Point(*p), None),
+            InspectRequest::Point(p) => {
+                self.validate_virtual_point(*p)?;
+                (InspectTarget::Point(*p), None)
+            }
             InspectRequest::Ref(r) => {
                 let state = session.state();
                 let entry = state.refs.get_live(r, epoch)?;
@@ -868,6 +976,16 @@ impl Engine {
             }
         };
         let inspection = self.uia.inspect(target, &ctx).await?;
+        if inspection.props.process_id != 0
+            && self.windows.is_more_privileged(inspection.props.process_id)
+            && inspection.props.name.is_empty()
+            && inspection.props.patterns.is_empty()
+        {
+            self.release(vec![inspection.key]).await;
+            return Err(WinwrightError::UipiBlocked {
+                target: self.windows.process_name(inspection.props.process_id),
+            });
+        }
         let (reference, _) = self.remember(session, &inspection, known_window).await;
         let props = &inspection.props;
 

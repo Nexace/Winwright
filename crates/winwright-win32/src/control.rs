@@ -13,10 +13,12 @@ use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::SetActiveWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-    IsWindow, IsZoomed, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE,
-    SWP_NOOWNERZORDER, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, WM_CLOSE,
+    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, GW_OWNER, GetForegroundWindow, GetWindow,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow, IsZoomed, PostMessageW,
+    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+    SetForegroundWindow, SetWindowPos, ShowWindow, WM_CLOSE,
 };
 use winwright_contracts::action::WindowVisualState;
 use winwright_contracts::geometry::PhysicalRect;
@@ -49,36 +51,81 @@ fn foreground() -> HWND {
     unsafe { GetForegroundWindow() }
 }
 
-/// Brings `hwnd` to the foreground. Windows only lets the foreground (or last-input) process
-/// change focus, so we temporarily attach to the foreground thread's input queue.
+/// True when `fg` is `target` or an owned popup/dialog belonging to `target`.
+fn is_foreground_match(fg: HWND, target: HWND) -> bool {
+    if fg.is_invalid() {
+        return false;
+    }
+    let mut cur = fg;
+    for _ in 0..8 {
+        if cur == target {
+            return true;
+        }
+        // SAFETY: handle-by-value query.
+        let Ok(owner) = (unsafe { GetWindow(cur, GW_OWNER) }) else {
+            break;
+        };
+        if owner.is_invalid() || owner == cur {
+            break;
+        }
+        cur = owner;
+    }
+    false
+}
+
+/// Brings `hwnd` to the foreground. Windows restricts foreground changes, so we grant
+/// permission with `AllowSetForegroundWindow`, temporarily attach thread input to both the
+/// current foreground thread and the target thread, then try `BringWindowToTop`,
+/// `SetForegroundWindow`, and `SetActiveWindow` across a short retry loop.
 pub fn focus_window(hwnd: u64) -> WinwrightResult<()> {
     let h = live(hwnd)?;
-    // SAFETY: handle-by-value Win32 calls; attach/detach are always paired below.
+    // SAFETY: handle-by-value Win32 calls; every AttachThreadInput(true) is paired with
+    // AttachThreadInput(false) on the same iteration before any return or sleep.
     unsafe {
         if IsIconic(h).as_bool() {
             let _ = ShowWindow(h, SW_RESTORE);
         }
-        for attempt in 0..3 {
-            if foreground() == h {
+        let mut target_pid = 0u32;
+        let target_thread = GetWindowThreadProcessId(h, Some(&mut target_pid));
+        let _ = AllowSetForegroundWindow(if target_pid != 0 {
+            target_pid
+        } else {
+            ASFW_ANY
+        });
+        for attempt in 0..5 {
+            let fg = foreground();
+            if is_foreground_match(fg, h) {
                 return Ok(());
             }
-            let fg_thread = GetWindowThreadProcessId(foreground(), None);
+            let fg_thread = if fg.is_invalid() {
+                0
+            } else {
+                GetWindowThreadProcessId(fg, None)
+            };
             let me = GetCurrentThreadId();
-            let attached = fg_thread != 0
+            let attached_fg = fg_thread != 0
                 && fg_thread != me
                 && AttachThreadInput(me, fg_thread, true).as_bool();
+            let attached_target = target_thread != 0
+                && target_thread != me
+                && target_thread != fg_thread
+                && AttachThreadInput(me, target_thread, true).as_bool();
             let _ = BringWindowToTop(h);
             let _ = SetForegroundWindow(h);
-            if attached {
+            let _ = SetActiveWindow(h);
+            if attached_target {
+                let _ = AttachThreadInput(me, target_thread, false);
+            }
+            if attached_fg {
                 let _ = AttachThreadInput(me, fg_thread, false);
             }
-            if foreground() == h {
+            if is_foreground_match(foreground(), h) {
                 return Ok(());
             }
-            std::thread::sleep(Duration::from_millis(30 * (attempt + 1)));
+            std::thread::sleep(Duration::from_millis(20 * (attempt + 1)));
         }
     }
-    if foreground() == h {
+    if is_foreground_match(foreground(), h) {
         Ok(())
     } else {
         Err(WinwrightError::WindowNotFocused {

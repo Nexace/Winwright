@@ -110,7 +110,14 @@ impl TargetFields {
 
     pub fn optional(&self) -> Result<Option<ElementTarget>> {
         if self.reference.is_none() && !self.has_locator() {
-            Ok(None)
+            match title_scope(&self.window) {
+                scope @ SnapshotTarget::Window(_) => Ok(Some(ElementTarget {
+                    reference: None,
+                    locator: None,
+                    scope,
+                })),
+                _ => Ok(None),
+            }
         } else {
             self.required().map(Some)
         }
