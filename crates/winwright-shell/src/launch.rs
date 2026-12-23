@@ -924,17 +924,19 @@ mod tests {
             std::fs::write(file, b"x").unwrap();
         }
 
+        let expected_dir = strip_verbatim(std::fs::canonicalize(&scratch.0).unwrap());
+        let expected_doc = expected_dir.join("notes.txt");
         assert_eq!(
             classify(scratch.0.to_str().unwrap(), None).unwrap(),
-            Target::Shell(scratch.0.clone().into_os_string())
+            Target::Shell(expected_dir.clone().into_os_string())
         );
         assert_eq!(
             classify(doc.to_str().unwrap(), None).unwrap(),
-            Target::Shell(doc.clone().into_os_string())
+            Target::Shell(expected_doc.clone().into_os_string())
         );
         assert_eq!(
             classify("notes.txt", Some(&scratch.0)).unwrap(),
-            Target::Shell(doc.clone().into_os_string())
+            Target::Shell(expected_doc.into_os_string())
         );
         for blocked in [&script, &installer, &shortcut, &web_shortcut, &unknown] {
             let err = classify(blocked.to_str().unwrap(), None).unwrap_err();
