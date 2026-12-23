@@ -2386,7 +2386,7 @@ impl Engine {
             if !step.verified {
                 step.warnings.push(format!(
                     "the combo box still shows {:?}, not {expected:?}",
-                    now.value.as_deref().unwrap_or_default()
+                    redacted_value(&now).unwrap_or_default()
                 ));
             }
         } else if !step.verified {
@@ -2695,7 +2695,11 @@ impl Engine {
         let proposed = ProposedAction {
             tool: action.name().into(),
             capability: Capability::WindowControl,
-            risk: ActionRisk::Normal,
+            risk: if matches!(action, WindowAction::Close { .. }) {
+                ActionRisk::Sensitive
+            } else {
+                ActionRisk::Normal
+            },
             target: Some(TargetSummary {
                 process: Some(window.process_name.clone()),
                 window: Some(window.title.clone()),

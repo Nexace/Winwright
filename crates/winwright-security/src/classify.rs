@@ -222,12 +222,10 @@ pub(crate) fn split_camel(id: &str) -> String {
     out
 }
 
-/// Folders whose contents are secrets wherever they are copied: browser profiles and app
-/// tokens (AppData), SSH, cloud and cluster credentials.
-/// Also the AI apps' own settings (an MCP server or hook entry there runs code) and PowerShell
-/// profiles (they run at every start), so writing them always asks.
+/// Folders whose contents are secrets wherever they are copied: SSH, cloud and cluster
+/// credentials, password managers, crypto wallets, AI app settings (an MCP server or hook entry
+/// there runs code), and PowerShell profiles (they run at every start).
 const SECRET_FOLDERS: &[&str] = &[
-    "appdata",
     ".ssh",
     ".aws",
     ".azure",
@@ -242,6 +240,13 @@ const SECRET_FOLDERS: &[&str] = &[
     "opencode",
     "powershell",
     "windowspowershell",
+    "gcloud",
+    "1password",
+    "bitwarden",
+    "keepass",
+    "electrum",
+    "exodus",
+    "wallets",
 ];
 /// File names that hold credentials.
 const SECRET_FILES: &[&str] = &[
@@ -257,8 +262,23 @@ const SECRET_FILES: &[&str] = &[
     "id_ed25519",
     "login data",
     "cookies",
+    "cookies.sqlite",
     "logins.json",
+    "logins-backup.json",
+    "key3.db",
     "key4.db",
+    "cert8.db",
+    "cert9.db",
+    "signons.sqlite",
+    "local state",
+    "web data",
+    "wallet.dat",
+    "token.json",
+    "tokens.json",
+    "credentials.json",
+    "secrets.json",
+    "secret.json",
+    "auth.json",
 ];
 /// Key stores and password databases.
 const SECRET_EXTENSIONS: &[&str] = &[
@@ -287,12 +307,77 @@ pub fn transfer_risk(from: &Path, to: &Path) -> ActionRisk {
     }
 }
 
+/// Subpaths under `AppData` that hold browser profiles, credentials, DPAPI keys, wallets,
+/// tokens, or Winwright's own state. Ordinary temp/cache/program folders stay allowed.
+fn is_secret_appdata(subpath: &[String]) -> bool {
+    let inner = match subpath.first().map(String::as_str) {
+        None => return true,
+        Some("local" | "roaming" | "locallow") => &subpath[1..],
+        Some(_) => subpath,
+    };
+    if inner.is_empty() {
+        return true;
+    }
+    let first = inner[0].as_str();
+    let second = inner.get(1).map(String::as_str);
+    let known_tree = matches!(
+        (first, second),
+        ("google", Some("chrome"))
+            | (
+                "microsoft",
+                Some(
+                    "edge" | "credentials" | "protect" | "vault" | "crypto" | "systemcertificates"
+                )
+            )
+            | ("bravesoftware", Some("brave-browser"))
+            | (
+                "opera software"
+                    | "vivaldi"
+                    | "chromium"
+                    | "tor browser"
+                    | "mozilla"
+                    | "waterfox"
+                    | "librewolf"
+                    | "the browser company"
+                    | "winwright",
+                _
+            )
+    );
+    if known_tree {
+        return true;
+    }
+    const APPDATA_SECRET_PARTS: &[&str] = &[
+        "user data",
+        "local storage",
+        "session storage",
+        "indexeddb",
+        "credentials",
+        "vault",
+        "wallets",
+        "tokens",
+        "secrets",
+        "keyrings",
+        "keychains",
+        "ssh",
+        "gpg",
+        "aws",
+        "azure",
+    ];
+    inner
+        .iter()
+        .any(|p| APPDATA_SECRET_PARTS.contains(&p.as_str()))
+        || inner
+            .windows(2)
+            .any(|w| w[0] == "network" && w[1] == "cookies")
+}
+
 /// Whether `path` is, or lies inside, something that holds secrets: keys, password databases,
-/// `.env` files, browser and app data, SSH and cloud credentials.
+/// `.env` files, browser profiles, credential/token stores under AppData, SSH and cloud
+/// credentials. Parent-directory (`..`) components are normalized lexically first.
 pub fn is_secret_path(path: &Path) -> bool {
-    let parts: Vec<String> = path
-        .components()
-        .filter_map(|c| match c {
+    let mut parts: Vec<String> = Vec::new();
+    for c in path.components() {
+        match c {
             Component::Normal(part) => {
                 let s = part.to_string_lossy().to_lowercase();
                 let base = s
@@ -300,17 +385,24 @@ pub fn is_secret_path(path: &Path) -> bool {
                     .next()
                     .unwrap_or(&s)
                     .trim_end_matches(['.', ' ']);
-                Some(base.to_owned())
+                parts.push(base.to_owned());
             }
-            _ => None,
-        })
-        .collect();
+            Component::ParentDir => {
+                parts.pop();
+            }
+            _ => {}
+        }
+    }
     let file = parts.last().map(String::as_str).unwrap_or_default();
     let extension = file
         .rsplit_once('.')
         .map(|(_, ext)| ext)
         .unwrap_or_default();
     parts.iter().any(|p| SECRET_FOLDERS.contains(&p.as_str()))
+        || parts
+            .iter()
+            .position(|p| p == "appdata")
+            .is_some_and(|i| is_secret_appdata(&parts[i + 1..]))
         || SECRET_FILES.contains(&file)
         || file.starts_with(".env.")
         || SECRET_EXTENSIONS.contains(&extension)
@@ -400,8 +492,35 @@ pub fn stricter(a: Capability, b: Capability) -> Capability {
     if rank(b) > rank(a) { b } else { a }
 }
 
+fn command_token_capability(program: &str) -> Capability {
+    let cap = program_capability(program);
+    let name = program
+        .trim()
+        .trim_matches('"')
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(['.', ' '])
+        .to_ascii_lowercase();
+    let extra = if name == "%comspec%" {
+        Capability::Shell
+    } else if let Some((_, ext)) = name.rsplit_once('.') {
+        if ext == "ps1" {
+            Capability::PowerShell
+        } else if SCRIPT_EXTENSIONS.contains(&ext) || ext == "msc" {
+            Capability::Shell
+        } else {
+            Capability::ProcessLaunch
+        }
+    } else {
+        Capability::ProcessLaunch
+    };
+    stricter(cap, extra)
+}
+
 /// Capability a typed command line needs when Enter runs it (the Run box, Start search, the
-/// Explorer address bar). `cmd/c ...` counts as `cmd` too.
+/// Explorer address bar). `cmd/c ...` counts as `cmd` too, and script files or `%COMSPEC%`
+/// count as shell execution.
 pub fn command_capability(command: &str) -> Capability {
     let command = command.trim_start();
     let program = match command.strip_prefix('"') {
@@ -410,8 +529,8 @@ pub fn command_capability(command: &str) -> Capability {
     };
     let before_switch = program.split('/').next().unwrap_or_default();
     stricter(
-        program_capability(program),
-        program_capability(before_switch),
+        command_token_capability(program),
+        command_token_capability(before_switch),
     )
 }
 
@@ -614,6 +733,20 @@ mod tests {
                 Capability::Shell,
             ),
             ("cmd/c del x", Capability::Shell),
+            ("%COMSPEC% /c whoami", Capability::Shell),
+            ("%comspec%/c whoami", Capability::Shell),
+            (r"C:\scripts\run.bat", Capability::Shell),
+            (r"C:\scripts\run.cmd", Capability::Shell),
+            (r"C:\scripts\run.vbs", Capability::Shell),
+            (r"C:\scripts\run.vbe", Capability::Shell),
+            (r"C:\scripts\run.hta", Capability::Shell),
+            (r"C:\scripts\run.js", Capability::Shell),
+            (r"C:\scripts\run.jse", Capability::Shell),
+            (r"C:\scripts\run.wsf", Capability::Shell),
+            (r"C:\scripts\run.wsh", Capability::Shell),
+            (r"C:\scripts\run.msc", Capability::Shell),
+            (r#""C:\my scripts\run.ps1" -Flag"#, Capability::PowerShell),
+            ("run.bat. ", Capability::Shell),
             ("notepad", Capability::ProcessLaunch),
             ("C:\\Users\\Ann\\Documents", Capability::ProcessLaunch),
             ("", Capability::ProcessLaunch),
@@ -683,6 +816,18 @@ mod tests {
             r"C:\Users\me\code\.env.local",
             r"D:\vault.kdbx",
             r"C:\Users\me\AppData\Roaming\app\token.json",
+            r"C:\Users\me\AppData",
+            r"C:\Users\me\AppData\Local",
+            r"C:\Users\me\AppData\Local\Google\Chrome\User Data\Default\Login Data",
+            r"C:\Users\me\AppData\Local\Microsoft\Edge\User Data\Default\Cookies",
+            r"C:\Users\me\AppData\Roaming\Mozilla\Firefox\Profiles\abc\key4.db",
+            r"C:\Users\me\AppData\Roaming\Microsoft\Credentials\DFBE70A7E5CC19A3",
+            r"C:\Users\me\AppData\Roaming\Microsoft\Protect\S-1-5-21",
+            r"C:\Users\me\AppData\Roaming\Microsoft\Vault\file",
+            r"C:\Users\me\AppData\Roaming\Electrum\wallets\default_wallet",
+            r"C:\Users\me\AppData\Local\Temp\.env",
+            r"C:\Users\me\AppData\Local\Temp\..\Google\Chrome\User Data\Default\Cookies",
+            r"C:\Users\me\Documents\..\.ssh\id_rsa",
         ] {
             assert!(is_secret_path(Path::new(p)), "{p}");
         }
@@ -690,6 +835,11 @@ mod tests {
             r"C:\Users\me\Documents\notes.txt",
             r"C:\Users\me\code\environment.md",
             r"C:\Users\me\code\src\main.rs",
+            r"C:\Users\me\AppData\Local\Temp",
+            r"C:\Users\me\AppData\Local\Temp\winwright-scratch.txt",
+            r"C:\Users\me\AppData\Local\npm-cache\_cacache\index",
+            r"C:\Users\me\AppData\Local\pip\cache\http\a",
+            r"C:\Users\me\.ssh\..\Documents\notes.txt",
         ] {
             assert!(!is_secret_path(Path::new(p)), "{p}");
         }

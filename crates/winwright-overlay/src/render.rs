@@ -3,7 +3,7 @@
 
 use std::ffi::c_void;
 
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, POINT, RECT, SIZE};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
@@ -15,12 +15,12 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, FindWindowW, HWND_TOPMOST, IsWindowVisible, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos, ShowWindow, ULW_ALPHA,
-    UpdateLayeredWindow, WINDOW_EX_STYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DestroyWindow, EnumWindows, GetClassNameW, HWND_TOPMOST, IsWindowVisible,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowPos,
+    ShowWindow, ULW_ALPHA, UpdateLayeredWindow, WINDOW_EX_STYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{BOOL, PCWSTR, w};
 use winwright_contracts::geometry::{PhysicalPoint, PhysicalRect};
 use winwright_contracts::overlay::{OverlayRequest, OverlayStyle};
 use winwright_contracts::{WinwrightError, WinwrightResult};
@@ -275,6 +275,31 @@ pub struct Created {
 /// A pointer closer than this to where it lands just appears there.
 const MIN_GLIDE: i32 = 8;
 
+/// True when any top-level `WinwrightConfirm` window across all processes is visible.
+fn any_confirm_dialog_visible() -> bool {
+    unsafe extern "system" fn check(hwnd: HWND, found: LPARAM) -> BOOL {
+        // SAFETY: any handle value is accepted by IsWindowVisible.
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            return BOOL(1);
+        }
+        let mut class = [0u16; 32];
+        // SAFETY: `class` is writable for its length; returns chars copied excluding NUL.
+        let len = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
+        // SAFETY: `CLASS` is a static NUL-terminated string literal.
+        let expected = unsafe { crate::confirm::CLASS.as_wide() };
+        if len == expected.len() && &class[..len] == expected {
+            // SAFETY: `found` points to a local `bool` alive for the synchronous EnumWindows call.
+            unsafe { *(found.0 as *mut bool) = true };
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+    let mut found = false;
+    // SAFETY: `found` outlives the synchronous EnumWindows call.
+    let _ = unsafe { EnumWindows(Some(check), LPARAM((&raw mut found) as isize)) };
+    found
+}
+
 /// Renders `request` into a new, shown overlay window. `None` when no part of it lies on a
 /// monitor (for example the rect of a minimized window). A pointer is first shown with its
 /// tip on `glide_from`, ready to glide to the target.
@@ -285,11 +310,7 @@ pub fn create_overlay(
 ) -> WinwrightResult<Option<Created>> {
     // Nothing is drawn while any Winwright process asks the person: an overlay could cover or
     // label the dialog's text (each process only knows its own dialogs).
-    // SAFETY: looks a window up by class; nothing is kept.
-    if let Ok(dialog) = unsafe { FindWindowW(crate::confirm::CLASS, PCWSTR::null()) }
-        // SAFETY: any handle value is accepted.
-        && unsafe { IsWindowVisible(dialog) }.as_bool()
-    {
+    if any_confirm_dialog_visible() {
         return Ok(None);
     }
     let geometry = monitor_geometry(request.rect)?;

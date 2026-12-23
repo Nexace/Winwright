@@ -353,7 +353,16 @@ pub(crate) fn classify(app: &str, working_dir: Option<&Path>) -> WinwrightResult
 
 fn classify_path(path: PathBuf, app: &str) -> WinwrightResult<Target> {
     match std::fs::metadata(&path) {
-        Ok(meta) if meta.is_dir() => Ok(Target::Shell(path.into_os_string())),
+        Ok(meta) if meta.is_dir() => {
+            if on_network(&path) {
+                return Err(remote_executable(&path));
+            }
+            let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+            if on_network(&canonical) {
+                return Err(remote_executable(&canonical));
+            }
+            Ok(Target::Shell(strip_verbatim(canonical).into_os_string()))
+        }
         Ok(_) => classify_file(path),
         Err(_)
             if path.extension().is_none()
@@ -372,14 +381,41 @@ fn classify_file(path: PathBuf) -> WinwrightResult<Target> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     check_extension(&name)?;
-    if is_executable(&name) {
-        if on_network(&path) {
-            return Err(remote_executable(&path));
-        }
-        Ok(Target::Process(path))
-    } else {
-        Ok(Target::Shell(path.into_os_string()))
+    if on_network(&path) {
+        return Err(remote_executable(&path));
     }
+    // Resolve symlinks/junctions so neither alias nor target can bypass policy or network checks.
+    let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+    if on_network(&canonical) {
+        return Err(remote_executable(&canonical));
+    }
+    let canonical = strip_verbatim(canonical);
+    let canon_name = canonical
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    check_extension(&canon_name)?;
+    if is_executable(&name) || is_executable(&canon_name) {
+        Ok(Target::Process(canonical))
+    } else {
+        Ok(Target::Shell(canonical.into_os_string()))
+    }
+}
+
+/// Drops `\\?\` from drive paths and turns `\\?\UNC\` back into `\\`, keeping paths readable.
+pub(crate) fn strip_verbatim(path: PathBuf) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\")
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        return PathBuf::from(rest);
+    }
+    path
 }
 
 fn is_executable(name: &str) -> bool {
@@ -1094,5 +1130,21 @@ mod tests {
     fn bare_shell_scheme_is_blocked() {
         let err = classify("shell:", None).unwrap_err();
         assert_eq!(err.code(), ErrorCode::ActionBlocked, "{err}");
+    }
+
+    #[test]
+    fn strip_verbatim_preserves_drive_and_unc_paths() {
+        assert_eq!(
+            strip_verbatim(PathBuf::from(r"\\?\C:\Windows\notepad.exe")),
+            PathBuf::from(r"C:\Windows\notepad.exe")
+        );
+        assert_eq!(
+            strip_verbatim(PathBuf::from(r"\\?\UNC\srv\share\a.exe")),
+            PathBuf::from(r"\\srv\share\a.exe")
+        );
+        assert_eq!(
+            strip_verbatim(PathBuf::from(r"C:\Windows\notepad.exe")),
+            PathBuf::from(r"C:\Windows\notepad.exe")
+        );
     }
 }

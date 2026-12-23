@@ -6,6 +6,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
+use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx,
     CoTaskMemFree, CoUninitialize,
@@ -122,23 +123,35 @@ pub(crate) fn system_protected() -> Protected {
     Protected::new(trees, profile)
 }
 
-/// Balanced single-threaded apartment for the current blocking-pool thread.
-struct Apartment;
+/// Single-threaded apartment state for the current thread.
+enum Apartment {
+    /// We initialized COM on this thread and must call `CoUninitialize` on drop.
+    Initialized,
+    /// This thread is already in the MTA (`RPC_E_CHANGED_MODE`); STA calls run on a worker thread.
+    AlreadyMta,
+}
 
 impl Apartment {
     fn enter() -> WinwrightResult<Self> {
-        // SAFETY: plain apartment initialization for this thread; Drop balances it.
-        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }
-            .ok()
-            .map_err(|e| platform("CoInitializeEx", &e))?;
-        Ok(Self)
+        // SAFETY: plain apartment initialization for this thread; Drop balances it only when
+        // `CoInitializeEx` succeeded (S_OK or S_FALSE).
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        if hr.is_ok() {
+            Ok(Self::Initialized)
+        } else if hr == RPC_E_CHANGED_MODE {
+            Ok(Self::AlreadyMta)
+        } else {
+            Err(platform("CoInitializeEx", &windows::core::Error::from(hr)))
+        }
     }
 }
 
 impl Drop for Apartment {
     fn drop(&mut self) {
-        // SAFETY: balances the successful CoInitializeEx in `enter` on the same thread.
-        unsafe { CoUninitialize() };
+        if matches!(self, Self::Initialized) {
+            // SAFETY: balances the successful CoInitializeEx in `enter` on the same thread.
+            unsafe { CoUninitialize() };
+        }
     }
 }
 
@@ -271,9 +284,40 @@ impl IFileOperationProgressSink_Impl for RecycleGuard_Impl {
 }
 
 /// Moves `path` (display form, no `\\?\`) to the Recycle Bin. Never deletes permanently: items
-/// the shell cannot recycle are refused with `ActionBlocked`. Blocking; initializes an STA.
+/// the shell cannot recycle are refused with `ActionBlocked`. Blocking; if the calling thread
+/// is already in an MTA, marshals the STA-only `IFileOperation` onto a dedicated STA thread.
 pub(crate) fn recycle(path: &Path) -> WinwrightResult<()> {
-    let _apartment = Apartment::enter()?;
+    let apartment = Apartment::enter()?;
+    if matches!(apartment, Apartment::AlreadyMta) {
+        let target = path.to_path_buf();
+        return std::thread::Builder::new()
+            .name("winwright-recycle-sta".into())
+            .spawn(move || recycle_sta(&target))
+            .map_err(|e| WinwrightError::BackendUnavailable {
+                backend: "shell".into(),
+                reason: format!("cannot spawn STA recycle thread: {e}"),
+            })?
+            .join()
+            .map_err(|_| WinwrightError::ActionOutcomeUnknown {
+                operation: "delete".to_owned(),
+                reason: "STA recycle thread panicked".to_owned(),
+            })?;
+    }
+    recycle_inner(path)
+}
+
+fn recycle_sta(path: &Path) -> WinwrightResult<()> {
+    let apartment = Apartment::enter()?;
+    if matches!(apartment, Apartment::AlreadyMta) {
+        return Err(platform(
+            "CoInitializeEx",
+            &windows::core::Error::from(RPC_E_CHANGED_MODE),
+        ));
+    }
+    recycle_inner(path)
+}
+
+fn recycle_inner(path: &Path) -> WinwrightResult<()> {
     let shown = path.display();
     let wide_path = wide(path);
     // SAFETY: `wide_path` is NUL-terminated and outlives the call; no bind context is passed.

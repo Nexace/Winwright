@@ -3,9 +3,12 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::Path;
 
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+};
 use winwright_contracts::backend::OperationContext;
 use winwright_contracts::system::{FileResult, TextMatch, WriteMode};
 use winwright_contracts::{WinwrightError, WinwrightResult};
@@ -14,7 +17,8 @@ use winwright_security::is_secret_path;
 use crate::glob::Glob;
 use crate::io_platform;
 use crate::ops::{
-    MAX_SEARCH_RESULTS, Walk, is_directory, is_reparse_point, mutable_entry, recycle_entry, walk,
+    MAX_SEARCH_RESULTS, Walk, check_not_hard_linked, file_info, is_directory, is_reparse_point,
+    mutable_entry, recycle_entry, temp_sibling, walk,
 };
 use crate::path::{Protected, display, missing, resolve_existing, resolve_stored_entry};
 
@@ -280,19 +284,12 @@ fn create_new(dest: &Path, bytes: &[u8]) -> WinwrightResult<()> {
         .map_err(|e| io_platform("write file", &e))
 }
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
 /// Replaces an existing file: the new content is written beside it first, the old file goes
 /// to the Recycle Bin, then the new one takes its name. A failure part-way leaves both
 /// versions findable and says where.
 fn replace(dest: &Path, bytes: &[u8]) -> WinwrightResult<()> {
-    let name = dest
-        .file_name()
-        .ok_or_else(|| WinwrightError::invalid("the file has no name"))?;
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut temp_name = name.to_owned();
-    temp_name.push(format!(".winwright-{}-{seq}.tmp", std::process::id()));
-    let temp: PathBuf = dest.with_file_name(temp_name);
+    check_not_hard_linked(dest, "replace")?;
+    let temp = temp_sibling(dest)?;
     create_new(&temp, bytes)?;
     if let Err(err) = recycle_entry(dest) {
         let _ = fs::remove_file(&temp);
@@ -308,21 +305,37 @@ fn replace(dest: &Path, bytes: &[u8]) -> WinwrightResult<()> {
     })
 }
 
-/// Appends `content` in the file's own encoding (UTF-16 files stay UTF-16).
+/// Appends `content` in the file's own encoding (UTF-16 files stay UTF-16). Opens without
+/// following reparse points and checks the link count on the same handle before writing.
 fn append(dest: &Path, content: &str) -> WinwrightResult<()> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(dest)
+        .map_err(|e| io_platform("open file", &e))?;
+    let info = file_info(&file)?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(WinwrightError::invalid(format!(
+            "{} is a link; write to the file it points to",
+            display(dest).display()
+        )));
+    }
+    if info.nNumberOfLinks > 1 {
+        return Err(WinwrightError::invalid(format!(
+            "{} has multiple hard links; refusing to append to it",
+            display(dest).display()
+        )));
+    }
     let mut head = [0u8; 3];
-    let read = fs::File::open(dest)
-        .and_then(|mut f| f.read(&mut head))
+    let read = file
+        .read(&mut head)
         .map_err(|e| io_platform("read file", &e))?;
     let encoding = match &head[..read] {
         [0xFF, 0xFE, ..] => Encoding::Utf16Le,
         [0xFE, 0xFF, ..] => Encoding::Utf16Be,
         _ => Encoding::Utf8,
     };
-    let mut file = OpenOptions::new()
-        .append(true)
-        .open(dest)
-        .map_err(|e| io_platform("open file", &e))?;
     file.write_all(&encode_body(content, encoding))
         .map_err(|e| io_platform("write file", &e))
 }
@@ -458,7 +471,7 @@ mod tests {
     }
 
     /// A scratch folder under `target`, removed by the caller.
-    fn scratch(tag: &str) -> PathBuf {
+    fn scratch(tag: &str) -> std::path::PathBuf {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
             r"..\..\target\winwright-files-{tag}-{}",
             std::process::id()

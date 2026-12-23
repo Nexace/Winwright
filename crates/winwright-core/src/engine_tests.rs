@@ -1177,7 +1177,7 @@ async fn physical_paths_need_an_input_backend() {
 #[tokio::test]
 async fn window_close_is_verified() {
     let fake = Fake::new();
-    let engine = engine(&fake);
+    let engine = engine(&fake).with_confirmer(confirmer(true));
     let session = engine.session(&sid(), "test").unwrap();
     let r = engine
         .window_action(

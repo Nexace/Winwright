@@ -517,12 +517,22 @@ impl Engine {
     /// Refuses to touch Winwright's own windows (its confirmation dialogs above all), including
     /// those of other Winwright processes: a CLI call must not answer the MCP server's dialog.
     pub(crate) fn guard_self(&self, process_id: u32, what: &str) -> WinwrightResult<()> {
-        if process_id == std::process::id()
-            || self
-                .windows
-                .process_name(process_id)
-                .eq_ignore_ascii_case("winwright.exe")
-        {
+        static SELF_NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        let blocked = if process_id == std::process::id() {
+            true
+        } else {
+            let name = self.windows.process_name(process_id);
+            let self_name = SELF_NAME.get_or_init(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            });
+            name.eq_ignore_ascii_case("winwright.exe")
+                || self_name
+                    .as_deref()
+                    .is_some_and(|s| name.eq_ignore_ascii_case(s))
+        };
+        if blocked {
             return Err(WinwrightError::ActionBlocked {
                 reason: format!("{what} belongs to Winwright itself and cannot be automated"),
             });

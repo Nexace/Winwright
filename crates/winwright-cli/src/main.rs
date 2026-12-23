@@ -540,7 +540,9 @@ fn lead(
             TRAY_SETTINGS => tray_menu::open_settings(&menu_tray),
             TRAY_CHECK => tray_menu::check_this_pc(&menu_tray),
             TRAY_UPDATE => {
-                if let Some(release) = update::available() {
+                if let Some(release) = update::available()
+                    && update::is_valid_release_url(&release.url)
+                {
                     spawn_detached(std::process::Command::new("explorer.exe").arg(release.url));
                 }
             }

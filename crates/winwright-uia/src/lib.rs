@@ -100,7 +100,14 @@ impl UiaBackend {
         }
         tokio::select! {
             result = rx => result.map_err(|_| unavailable())?,
-            () = ctx.cancel.cancelled() => Err(WinwrightError::Cancelled),
+            () = ctx.cancel.cancelled() => Err(if mutating {
+                WinwrightError::ActionOutcomeUnknown {
+                    operation: operation.to_owned(),
+                    reason: "cancelled after dispatch; the action may have run".to_owned(),
+                }
+            } else {
+                WinwrightError::Cancelled
+            }),
             () = &mut deadline_sleep => Err(if mutating {
                 WinwrightError::ActionOutcomeUnknown {
                     operation: operation.to_owned(),
@@ -263,6 +270,26 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::Timeout, "{err}");
+    }
+
+    #[tokio::test]
+    async fn dispatched_action_cancelled_is_outcome_unknown() {
+        let (uia, mut rx) = stalled(4);
+        let cancel = CancellationToken::new();
+        let op_ctx = OperationContext::new(
+            SessionId::parse("uia-tests").unwrap(),
+            Duration::from_secs(5),
+            cancel.clone(),
+        );
+        let task = tokio::spawn(async move {
+            uia.execute_pattern(KEY, UiPatternAction::Invoke, &op_ctx)
+                .await
+        });
+        // Wait until the worker receives the command before cancelling.
+        assert!(matches!(rx.recv().await, Some(Command::Execute { .. })));
+        cancel.cancel();
+        let err = task.await.unwrap().unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ActionOutcomeUnknown, "{err}");
     }
 
     #[tokio::test]
