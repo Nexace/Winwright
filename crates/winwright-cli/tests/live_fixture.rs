@@ -440,6 +440,7 @@ async fn phase4_waits_replace_sleeps() {
         window,
         value: value.map(Into::into),
         value_match: Default::default(),
+        idle_ms: None,
         timeout_ms: Some(5_000),
     };
     let button = |name: &str| ElementLocator {

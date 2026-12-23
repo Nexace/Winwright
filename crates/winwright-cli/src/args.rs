@@ -841,9 +841,125 @@ mod tests {
         };
         assert_eq!(s.idle_minutes, 5);
     }
+
+    #[test]
+    fn wait_supports_positional_and_flag_forms_and_rejects_conflicts() {
+        use winwright_contracts::wait::WaitState;
+
+        let parse_wait = |args: &[&str]| {
+            let mut full = vec!["winwright", "wait"];
+            full.extend_from_slice(args);
+            let cli = Cli::try_parse_from(full).unwrap();
+            let Some(Command::Wait(w)) = cli.command else {
+                panic!()
+            };
+            w.request()
+        };
+
+        // Legacy positional form still works.
+        let r = parse_wait(&["exists", "--role", "Button", "--name", "Save"]).unwrap();
+        assert_eq!(r.state, WaitState::Exists);
+        assert!(r.locator.is_some());
+        let r = parse_wait(&["window-open", "--window", "Notepad"]).unwrap();
+        assert_eq!(r.state, WaitState::WindowOpen);
+        assert_eq!(r.window.unwrap().title.as_deref(), Some("Notepad"));
+        let r = parse_wait(&["enabled", "e14"]).unwrap();
+        assert_eq!(r.state, WaitState::Enabled);
+        assert_eq!(r.reference.as_deref(), Some("e14"));
+
+        // Flag-style window waits (including --process alone).
+        let r = parse_wait(&[
+            "--window",
+            "Notepad",
+            "--process",
+            "notepad.exe",
+            "--state",
+            "appear",
+        ])
+        .unwrap();
+        assert_eq!(r.state, WaitState::WindowOpen);
+        assert_eq!(r.timeout_ms, Some(10_000));
+        assert_eq!(
+            r.window.as_ref().unwrap().process.as_deref(),
+            Some("notepad.exe")
+        );
+        let r = parse_wait(&["--process", "notepad.exe", "--state", "disappear"]).unwrap();
+        assert_eq!(r.state, WaitState::WindowClosed);
+        let r = parse_wait(&["--window", "Notepad", "--state", "focus"]).unwrap();
+        assert_eq!(r.state, WaitState::WindowFocused);
+
+        // Flag-style control waits.
+        let r = parse_wait(&[
+            "--window", "Notepad", "--role", "Button", "--name", "Save", "--state", "enabled",
+        ])
+        .unwrap();
+        assert_eq!(r.state, WaitState::Enabled);
+        assert!(matches!(r.scope, SnapshotTarget::Window(_)));
+        let r = parse_wait(&["--name", "Spinner", "--state", "disappear"]).unwrap();
+        assert_eq!(r.state, WaitState::Missing);
+
+        // Flag-style text substring wait.
+        let r = parse_wait(&["--window", "Notepad", "--text", "Saved"]).unwrap();
+        assert_eq!(r.state, WaitState::Text);
+        assert_eq!(r.value.as_deref(), Some("Saved"));
+        assert_eq!(r.value_match, MatchMode::Contains);
+
+        // Flag-style idle wait (scoped and desktop-wide).
+        let r = parse_wait(&["--idle-ms", "400"]).unwrap();
+        assert_eq!(r.state, WaitState::Idle);
+        assert_eq!(r.idle_ms, Some(400));
+        assert!(r.window.is_none());
+        let r = parse_wait(&[
+            "--window",
+            "Notepad",
+            "--idle-ms",
+            "400",
+            "--timeout-ms",
+            "2000",
+        ])
+        .unwrap();
+        assert_eq!(r.window.unwrap().title.as_deref(), Some("Notepad"));
+        assert_eq!(r.timeout_ms, Some(2000));
+
+        // Contradictory or incomplete combinations fail clearly.
+        assert!(parse_wait(&[]).is_err(), "no condition");
+        assert!(
+            parse_wait(&["--state", "appear"]).is_err(),
+            "appear without target"
+        );
+        assert!(
+            parse_wait(&["--state", "focus"]).is_err(),
+            "focus without window"
+        );
+        assert!(
+            parse_wait(&["--name", "Save", "--state", "focus"]).is_err(),
+            "focus with element locator"
+        );
+        assert!(
+            parse_wait(&["--window", "Notepad", "--state", "enabled"]).is_err(),
+            "enabled without control"
+        );
+        assert!(
+            parse_wait(&["--idle-ms", "200", "--state", "appear"]).is_err(),
+            "idle-ms with --state"
+        );
+        assert!(
+            parse_wait(&["--idle-ms", "200", "--name", "Save"]).is_err(),
+            "idle-ms with locator"
+        );
+        assert!(
+            parse_wait(&["--idle-ms", "5000", "--timeout-ms", "1000"]).is_err(),
+            "idle-ms > timeout-ms"
+        );
+        assert!(parse_wait(&["--idle-ms", "0"]).is_err(), "idle-ms == 0");
+        assert!(
+            parse_wait(&["--text", "Done", "--value", "Other"]).is_err(),
+            "text + value in flag form"
+        );
+    }
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum WaitStateArg {
     Exists,
     Missing,
@@ -856,18 +972,40 @@ pub enum WaitStateArg {
     Text,
     WindowOpen,
     WindowClosed,
+    WindowFocused,
+    Idle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum WaitFlagState {
+    /// Window opens or control exists.
+    Appear,
+    /// Window closes or control disappears.
+    Disappear,
+    /// Window becomes the foreground window.
+    Focus,
+    /// Control becomes enabled.
+    Enabled,
 }
 
 #[derive(Args)]
 pub struct WaitArgs {
+    /// Positional state (legacy form): exists|missing|visible|hidden|enabled|disabled|focused|value|text|window-open|window-closed|window-focused|idle.
     #[arg(value_enum)]
-    pub state: WaitStateArg,
-    /// Element ref/locator; for window-open/window-closed use --window/--process/--hwnd.
+    pub state: Option<WaitStateArg>,
+    /// Flag-style state: appear|disappear|focus (window) or appear|disappear|enabled (control).
+    #[arg(long = "state", value_enum, conflicts_with = "state")]
+    pub flag_state: Option<WaitFlagState>,
+    /// Element ref/locator; for window/idle waits use --window/--process/--hwnd.
     #[command(flatten)]
     pub target: TargetArgs,
     /// Expected value/text for the `value` and `text` states.
     #[arg(long)]
     pub value: Option<String>,
+    /// Succeed when UIA emits no structure/property/focus events for this many ms.
+    #[arg(long)]
+    pub idle_ms: Option<u64>,
+    /// Maximum wait time in ms (default 10000, max 600000).
     #[arg(long)]
     pub timeout_ms: Option<u64>,
 }
@@ -875,43 +1013,249 @@ pub struct WaitArgs {
 impl WaitArgs {
     pub fn request(&self) -> WinwrightResult<winwright_contracts::wait::WaitRequest> {
         use winwright_contracts::wait::{WaitRequest, WaitState};
-        let state = match self.state {
-            WaitStateArg::Exists => WaitState::Exists,
-            WaitStateArg::Missing => WaitState::Missing,
-            WaitStateArg::Visible => WaitState::Visible,
-            WaitStateArg::Hidden => WaitState::Hidden,
-            WaitStateArg::Enabled => WaitState::Enabled,
-            WaitStateArg::Disabled => WaitState::Disabled,
-            WaitStateArg::Focused => WaitState::Focused,
-            WaitStateArg::Value => WaitState::Value,
-            WaitStateArg::Text => WaitState::Text,
-            WaitStateArg::WindowOpen => WaitState::WindowOpen,
-            WaitStateArg::WindowClosed => WaitState::WindowClosed,
+
+        let invalid = |msg: &str| Err(WinwrightError::invalid(msg.to_owned()));
+        let window_sel = self.target.scope.selector();
+        let has_window = !window_sel.is_empty();
+        let has_ref = self.target.reference.is_some();
+        let has_locator = !self.target.locator.is_empty();
+        let has_element = has_ref || has_locator;
+        // An idle wait longer than the default timeout could never succeed: stretch the default
+        // timeout to fit --idle-ms unless the caller set --timeout-ms explicitly.
+        let default_timeout = match self.idle_ms {
+            Some(idle) if self.state.is_none() && self.flag_state.is_none() => {
+                idle.max(WaitRequest::DEFAULT_TIMEOUT_MS)
+            }
+            _ => WaitRequest::DEFAULT_TIMEOUT_MS,
         };
-        let value_match = self.target.locator.match_mode();
-        if state.is_window_state() {
-            return Ok(WaitRequest {
-                state,
-                reference: None,
-                locator: None,
-                scope: SnapshotTarget::Active,
-                window: Some(self.target.scope.selector()),
-                value: None,
-                value_match,
-                timeout_ms: self.timeout_ms,
-            });
-        }
-        let target = self.target.target()?;
-        Ok(WaitRequest {
-            state,
-            reference: target.reference,
-            locator: target.locator,
-            scope: target.scope,
-            window: None,
-            value: self.value.clone(),
-            value_match,
-            timeout_ms: self.timeout_ms,
-        })
+        let timeout_ms = Some(self.timeout_ms.unwrap_or(default_timeout));
+
+        let req = match (self.state, self.flag_state) {
+            // Legacy positional form (plus positional window-focused / idle).
+            (Some(pos), None) => {
+                let state = match pos {
+                    WaitStateArg::Exists => WaitState::Exists,
+                    WaitStateArg::Missing => WaitState::Missing,
+                    WaitStateArg::Visible => WaitState::Visible,
+                    WaitStateArg::Hidden => WaitState::Hidden,
+                    WaitStateArg::Enabled => WaitState::Enabled,
+                    WaitStateArg::Disabled => WaitState::Disabled,
+                    WaitStateArg::Focused => WaitState::Focused,
+                    WaitStateArg::Value => WaitState::Value,
+                    WaitStateArg::Text => WaitState::Text,
+                    WaitStateArg::WindowOpen => WaitState::WindowOpen,
+                    WaitStateArg::WindowClosed => WaitState::WindowClosed,
+                    WaitStateArg::WindowFocused => WaitState::WindowFocused,
+                    WaitStateArg::Idle => WaitState::Idle,
+                };
+                if state == WaitState::Idle {
+                    if has_element {
+                        return invalid(
+                            "idle waits are window- or desktop-scoped; remove ref/locator flags",
+                        );
+                    }
+                    if self.target.scope.all_windows {
+                        return invalid("cannot combine idle wait with --all-windows");
+                    }
+                    WaitRequest {
+                        state,
+                        reference: None,
+                        locator: None,
+                        scope: SnapshotTarget::Active,
+                        window: has_window.then_some(window_sel),
+                        value: None,
+                        value_match: MatchMode::Exact,
+                        idle_ms: self.idle_ms,
+                        timeout_ms: self.timeout_ms,
+                    }
+                } else if state.is_window_state() {
+                    if has_element {
+                        return invalid(
+                            "window waits take --window/--process/--hwnd only; remove ref/locator flags",
+                        );
+                    }
+                    WaitRequest {
+                        state,
+                        reference: None,
+                        locator: None,
+                        scope: SnapshotTarget::Active,
+                        window: Some(window_sel),
+                        value: None,
+                        value_match: self.target.locator.match_mode(),
+                        idle_ms: self.idle_ms,
+                        timeout_ms: self.timeout_ms,
+                    }
+                } else {
+                    let target = self.target.target()?;
+                    WaitRequest {
+                        state,
+                        reference: target.reference,
+                        locator: target.locator,
+                        scope: target.scope,
+                        window: None,
+                        value: self.value.clone(),
+                        value_match: self.target.locator.match_mode(),
+                        idle_ms: self.idle_ms,
+                        timeout_ms: self.timeout_ms,
+                    }
+                }
+            }
+            // Flag-style --state appear|disappear|focus|enabled.
+            (None, Some(flag)) => {
+                if self.idle_ms.is_some() {
+                    return invalid(
+                        "cannot combine --idle-ms with --state; use --idle-ms alone (optionally with --window)",
+                    );
+                }
+                if self.value.is_some() {
+                    return invalid(
+                        "cannot combine --value with --state; use --text <substring> or positional `value`/`text`",
+                    );
+                }
+                match flag {
+                    WaitFlagState::Focus => {
+                        if has_element {
+                            return invalid(
+                                "--state focus waits for a window; remove ref/locator flags or use positional `focused` for a control",
+                            );
+                        }
+                        if !has_window {
+                            return invalid("--state focus needs --window, --process, or --hwnd");
+                        }
+                        WaitRequest {
+                            state: WaitState::WindowFocused,
+                            reference: None,
+                            locator: None,
+                            scope: SnapshotTarget::Active,
+                            window: Some(window_sel),
+                            value: None,
+                            value_match: MatchMode::Exact,
+                            idle_ms: None,
+                            timeout_ms,
+                        }
+                    }
+                    WaitFlagState::Enabled => {
+                        if !has_element {
+                            return invalid(
+                                "--state enabled needs a control target (ref or --role/--name/--id/--label)",
+                            );
+                        }
+                        let target = self.target.target()?;
+                        WaitRequest {
+                            state: WaitState::Enabled,
+                            reference: target.reference,
+                            locator: target.locator,
+                            scope: target.scope,
+                            window: None,
+                            value: None,
+                            value_match: self.target.locator.match_mode(),
+                            idle_ms: None,
+                            timeout_ms,
+                        }
+                    }
+                    WaitFlagState::Appear | WaitFlagState::Disappear => {
+                        if has_element {
+                            let target = self.target.target()?;
+                            WaitRequest {
+                                state: if flag == WaitFlagState::Appear {
+                                    WaitState::Exists
+                                } else {
+                                    WaitState::Missing
+                                },
+                                reference: target.reference,
+                                locator: target.locator,
+                                scope: target.scope,
+                                window: None,
+                                value: None,
+                                value_match: self.target.locator.match_mode(),
+                                idle_ms: None,
+                                timeout_ms,
+                            }
+                        } else if has_window {
+                            WaitRequest {
+                                state: if flag == WaitFlagState::Appear {
+                                    WaitState::WindowOpen
+                                } else {
+                                    WaitState::WindowClosed
+                                },
+                                reference: None,
+                                locator: None,
+                                scope: SnapshotTarget::Active,
+                                window: Some(window_sel),
+                                value: None,
+                                value_match: MatchMode::Exact,
+                                idle_ms: None,
+                                timeout_ms,
+                            }
+                        } else {
+                            return invalid(
+                                "--state appear/disappear needs a window (--window/--process/--hwnd) or a control (--role/--name/--id/ref)",
+                            );
+                        }
+                    }
+                }
+            }
+            // Flag-style --idle-ms <ms> [--window <scope>].
+            (None, None) if self.idle_ms.is_some() => {
+                if has_element {
+                    return invalid(
+                        "--idle-ms waits for the UI to go quiet; remove ref/locator flags (use --window/--process/--hwnd to scope)",
+                    );
+                }
+                if self.value.is_some() {
+                    return invalid("cannot combine --idle-ms with --value");
+                }
+                if self.target.scope.all_windows {
+                    return invalid("cannot combine --idle-ms with --all-windows");
+                }
+                WaitRequest {
+                    state: WaitState::Idle,
+                    reference: None,
+                    locator: None,
+                    scope: SnapshotTarget::Active,
+                    window: has_window.then_some(window_sel),
+                    value: None,
+                    value_match: MatchMode::Exact,
+                    idle_ms: self.idle_ms,
+                    timeout_ms,
+                }
+            }
+            // Flag-style [--window <scope>] --text <substring> (case-insensitive contains).
+            (None, None) if self.target.locator.text.is_some() => {
+                if self.value.is_some() {
+                    return invalid(
+                        "cannot combine --text with --value in flag-style wait; pass the substring to --text alone",
+                    );
+                }
+                let text = self.target.locator.text.clone().expect("checked");
+                let mut locator = self.target.locator.locator();
+                if !self.target.locator.regex {
+                    locator.match_mode = MatchMode::Contains;
+                }
+                let value_match = locator.match_mode;
+                WaitRequest {
+                    state: WaitState::Text,
+                    reference: self.target.reference.clone(),
+                    locator: if has_ref { None } else { Some(locator) },
+                    scope: self.target.scope.target(),
+                    window: None,
+                    value: Some(text),
+                    value_match,
+                    idle_ms: None,
+                    timeout_ms,
+                }
+            }
+            (None, None) => {
+                return invalid(
+                    "specify a wait condition: --state appear|disappear|focus|enabled, --text <substring>, --idle-ms <ms>, or a positional state",
+                );
+            }
+            (Some(_), Some(_)) => {
+                return invalid("give either a positional state or --state, not both");
+            }
+        };
+        req.validate().map_err(WinwrightError::invalid)?;
+        Ok(req)
     }
 }
 

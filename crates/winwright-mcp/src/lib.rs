@@ -459,7 +459,7 @@ impl WinwrightMcp {
     }
 
     #[tool(
-        description = "Wait for element state (exists/missing/visible/hidden/enabled/disabled/focused/value/text) or window-open/window-closed."
+        description = "Wait for element state (exists/missing/visible/hidden/enabled/disabled/focused/value/text), window-open/window-closed/window-focused, or idle (with idleMs)."
     )]
     async fn desktop_wait_for(&self, Parameters(input): Parameters<WaitInput>) -> ToolResult {
         Ok(match input.request() {

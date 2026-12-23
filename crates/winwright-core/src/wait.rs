@@ -21,6 +21,49 @@ use crate::snapshot::element_info;
 const FIRST_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_INTERVAL: Duration = Duration::from_millis(500);
 
+/// Pure backoff step for bounded polling fallback.
+fn next_interval(current: Duration) -> Duration {
+    (current * 3 / 2).min(MAX_INTERVAL)
+}
+
+/// Pure sleep duration: respects `remaining` and backs off at least 2x `took` so scanning a
+/// large tree never spins without a break.
+fn wait_nap(interval: Duration, took: Duration, remaining: Duration) -> Duration {
+    interval.max(took.saturating_mul(2)).min(remaining)
+}
+
+/// Tracks quiet time since the most recent UI Automation event.
+#[derive(Debug, Clone)]
+struct IdleTracker {
+    quiet_for: Duration,
+    last_event: Instant,
+    events: u32,
+}
+
+impl IdleTracker {
+    fn new(quiet_for: Duration, now: Instant) -> Self {
+        Self {
+            quiet_for,
+            last_event: now,
+            events: 0,
+        }
+    }
+
+    fn on_event(&mut self, now: Instant) {
+        self.last_event = now;
+        self.events = self.events.saturating_add(1);
+    }
+
+    fn remaining(&self, now: Instant) -> Duration {
+        self.quiet_for
+            .saturating_sub(now.saturating_duration_since(self.last_event))
+    }
+
+    fn is_idle(&self, now: Instant) -> bool {
+        self.remaining(now).is_zero()
+    }
+}
+
 enum Check {
     Done {
         element: Option<Box<(UiProps, String)>>,
@@ -53,7 +96,11 @@ fn element_state(req: &WaitRequest, p: &UiProps) -> Result<(), String> {
         WaitState::Text => {
             value_matches(req, &p.name) || redacted_value(p).is_some_and(|v| value_matches(req, &v))
         }
-        WaitState::Missing | WaitState::WindowOpen | WaitState::WindowClosed => false,
+        WaitState::Missing
+        | WaitState::WindowOpen
+        | WaitState::WindowClosed
+        | WaitState::WindowFocused
+        | WaitState::Idle => false,
     };
     if ok {
         return Ok(());
@@ -96,6 +143,9 @@ impl Engine {
             .map(Duration::from_millis)
             .unwrap_or_else(|| self.timeout());
         let ctx = session.operation(timeout)?;
+        if request.state == WaitState::Idle {
+            return self.wait_idle(&request, &ctx).await;
+        }
         let started = Instant::now();
         let mut events_rx = self.uia.events();
         let mut checks = 0u32;
@@ -144,8 +194,8 @@ impl Engine {
             }
             // A check of a big tree (a browser, an IDE) can take longer than the interval: wait at
             // least twice as long as it took, so the app is not scanned without a break.
-            let nap = interval.max(took * 2).min(remaining);
-            let min_gap = FIRST_INTERVAL.max(took * 2).min(remaining);
+            let nap = wait_nap(interval, took, remaining);
+            let min_gap = wait_nap(FIRST_INTERVAL, took, remaining);
             let wait_started = tokio::time::Instant::now();
             let mut sleep_for = None;
             match events_rx.as_mut() {
@@ -180,7 +230,97 @@ impl Engine {
                     }
                 }
             }
-            interval = (interval * 3 / 2).min(MAX_INTERVAL);
+            interval = next_interval(interval);
+        }
+    }
+
+    async fn wait_idle(
+        &self,
+        request: &WaitRequest,
+        ctx: &OperationContext,
+    ) -> WinwrightResult<WaitResult> {
+        let quiet_for = Duration::from_millis(request.idle_ms.expect("validated"));
+        let started = Instant::now();
+        let mut tracker = IdleTracker::new(quiet_for, started);
+        let mut events_rx = self.uia.events();
+        let mut checks = 0u32;
+        let mut matched_window = None;
+        loop {
+            if ctx.cancel.is_cancelled() {
+                return Err(WinwrightError::Cancelled);
+            }
+            let now = Instant::now();
+            checks += 1;
+            if let Some(selector) = &request.window {
+                let found = self
+                    .windows
+                    .list_windows()?
+                    .into_iter()
+                    .find(|w| selector.matches(w));
+                if found.is_none() {
+                    let remaining = ctx.remaining();
+                    if remaining.is_zero() {
+                        return Err(WinwrightError::Timeout {
+                            operation: format!(
+                                "wait_for Idle; last seen: no window matches {}",
+                                selector.describe()
+                            ),
+                            elapsed_ms: started.elapsed().as_millis() as u64,
+                        });
+                    }
+                    let nap = FIRST_INTERVAL.min(remaining);
+                    tokio::select! {
+                        () = tokio::time::sleep(nap) => {}
+                        () = ctx.cancel.cancelled() => return Err(WinwrightError::Cancelled),
+                    }
+                    tracker.on_event(Instant::now());
+                    continue;
+                }
+                matched_window = found;
+            }
+            if tracker.is_idle(now) {
+                return Ok(WaitResult {
+                    state: WaitState::Idle,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    checks,
+                    events: tracker.events,
+                    element: None,
+                    window: matched_window,
+                });
+            }
+            let remaining = ctx.remaining();
+            if remaining.is_zero() {
+                return Err(WinwrightError::Timeout {
+                    operation: format!(
+                        "wait_for Idle; last seen: {} event(s), {} ms left in quiet window",
+                        tracker.events,
+                        tracker.remaining(now).as_millis()
+                    ),
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                });
+            }
+            let wait_for = tracker.remaining(now).min(remaining);
+            match events_rx.as_mut() {
+                Some(sub) => {
+                    tokio::select! {
+                        changed = sub.rx.changed() => {
+                            if changed.is_ok() {
+                                tracker.on_event(Instant::now());
+                            } else {
+                                events_rx = None;
+                            }
+                        }
+                        () = tokio::time::sleep(wait_for) => {}
+                        () = ctx.cancel.cancelled() => return Err(WinwrightError::Cancelled),
+                    }
+                }
+                None => {
+                    tokio::select! {
+                        () = tokio::time::sleep(wait_for) => {}
+                        () = ctx.cancel.cancelled() => return Err(WinwrightError::Cancelled),
+                    }
+                }
+            }
         }
     }
 
@@ -192,24 +332,38 @@ impl Engine {
     ) -> WinwrightResult<Check> {
         if req.state.is_window_state() {
             let selector = req.window.as_ref().expect("validated");
-            let found = self
-                .windows
-                .list_windows()?
-                .into_iter()
-                .find(|w| selector.matches(w));
-            return Ok(match (req.state, found) {
-                (WaitState::WindowOpen, Some(w)) => Check::Done {
-                    element: None,
-                    window: Some(Box::new(w)),
+            let windows = self.windows.list_windows()?;
+            return Ok(match req.state {
+                WaitState::WindowOpen => match windows.into_iter().find(|w| selector.matches(w)) {
+                    Some(w) => Check::Done {
+                        element: None,
+                        window: Some(Box::new(w)),
+                    },
+                    None => Check::Pending(format!("no window matches {}", selector.describe())),
                 },
-                (WaitState::WindowOpen, None) => {
-                    Check::Pending(format!("no window matches {}", selector.describe()))
+                WaitState::WindowFocused => {
+                    let matching: Vec<_> = windows
+                        .into_iter()
+                        .filter(|w| selector.matches(w))
+                        .collect();
+                    if let Some(w) = matching.iter().find(|w| w.foreground).cloned() {
+                        Check::Done {
+                            element: None,
+                            window: Some(Box::new(w)),
+                        }
+                    } else if let Some(w) = matching.first() {
+                        Check::Pending(format!("window {:?} is open but not focused", w.title))
+                    } else {
+                        Check::Pending(format!("no window matches {}", selector.describe()))
+                    }
                 }
-                (_, None) => Check::Done {
-                    element: None,
-                    window: None,
+                _ => match windows.into_iter().find(|w| selector.matches(w)) {
+                    None => Check::Done {
+                        element: None,
+                        window: None,
+                    },
+                    Some(w) => Check::Pending(format!("window {:?} is still open", w.title)),
                 },
-                (_, Some(w)) => Check::Pending(format!("window {:?} is still open", w.title)),
             });
         }
 
@@ -323,6 +477,18 @@ impl Engine {
                     Ok(None)
                 }
             }
+            WaitState::Text => match matches
+                .iter()
+                .position(|m| element_state(req, &m.node.props).is_ok())
+            {
+                Some(i) => Ok(Some(i)),
+                None if matches.is_empty() => Err(format!("no element matches {}", describe())),
+                None => Err(format!(
+                    "{} matched but none has text {:?}",
+                    describe(),
+                    req.value.as_deref().unwrap_or_default()
+                )),
+            },
             _ => match resolve_one(&matches, None) {
                 Resolution::One(i) => element_state(req, &matches[i].node.props).map(|()| Some(i)),
                 Resolution::NotFound => Err(format!("no element matches {}", describe())),
@@ -377,5 +543,64 @@ impl Engine {
             all(&t.root, &mut keys);
         }
         self.release(keys).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_tracker_resets_quiet_window_on_events() {
+        let t0 = Instant::now();
+        let mut tracker = IdleTracker::new(Duration::from_millis(200), t0);
+        assert!(!tracker.is_idle(t0));
+        assert_eq!(tracker.remaining(t0), Duration::from_millis(200));
+        assert!(!tracker.is_idle(t0 + Duration::from_millis(199)));
+        tracker.on_event(t0 + Duration::from_millis(150));
+        assert_eq!(tracker.events, 1);
+        assert!(!tracker.is_idle(t0 + Duration::from_millis(349)));
+        assert_eq!(
+            tracker.remaining(t0 + Duration::from_millis(300)),
+            Duration::from_millis(50)
+        );
+        assert!(tracker.is_idle(t0 + Duration::from_millis(350)));
+        assert_eq!(
+            tracker.remaining(t0 + Duration::from_millis(500)),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn backoff_respects_ceiling_duration_and_remaining_budget() {
+        assert_eq!(
+            next_interval(Duration::from_millis(50)),
+            Duration::from_millis(75)
+        );
+        assert_eq!(next_interval(Duration::from_millis(400)), MAX_INTERVAL);
+        assert_eq!(
+            wait_nap(
+                Duration::from_millis(50),
+                Duration::from_millis(10),
+                Duration::from_millis(500)
+            ),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            wait_nap(
+                Duration::from_millis(50),
+                Duration::from_millis(100),
+                Duration::from_millis(500)
+            ),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            wait_nap(
+                Duration::from_millis(200),
+                Duration::from_millis(200),
+                Duration::from_millis(80)
+            ),
+            Duration::from_millis(80)
+        );
     }
 }

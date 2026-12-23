@@ -576,6 +576,8 @@ pub struct WaitInput {
     pub target: TargetFields,
     /// Expected text/value.
     pub value: Option<String>,
+    /// Quiet ms for state=idle.
+    pub idle_ms: Option<u64>,
     /// Timeout ms (default 10000, max 600000).
     pub timeout_ms: Option<u64>,
 }
@@ -583,10 +585,37 @@ pub struct WaitInput {
 impl WaitInput {
     pub fn request(&self) -> Result<WaitRequest> {
         let value_match = self.target.match_mode();
+        if self.state == WaitState::Idle {
+            if self.target.reference.is_some() || self.target.has_locator() {
+                return Err(WinwrightError::invalid(
+                    "idle waits are window- or desktop-scoped; omit ref and locator fields",
+                ));
+            }
+            let window = match self.target.window.as_deref() {
+                Some("*") | None => None,
+                Some(title) => Some(WindowSelector {
+                    title: Some(title.to_owned()),
+                    ..Default::default()
+                }),
+            };
+            let req = WaitRequest {
+                state: WaitState::Idle,
+                reference: None,
+                locator: None,
+                scope: SnapshotTarget::Active,
+                window,
+                value: None,
+                value_match,
+                idle_ms: self.idle_ms,
+                timeout_ms: self.timeout_ms,
+            };
+            req.validate().map_err(WinwrightError::invalid)?;
+            return Ok(req);
+        }
         if self.state.is_window_state() {
             let title = self.target.window.clone().ok_or_else(|| {
                 WinwrightError::invalid(
-                    "window-open/window-closed need `window` (a title substring)",
+                    "window-open/window-closed/window-focused need `window` (a title substring)",
                 )
             })?;
             return Ok(WaitRequest {
@@ -600,6 +629,7 @@ impl WaitInput {
                 }),
                 value: None,
                 value_match,
+                idle_ms: self.idle_ms,
                 timeout_ms: self.timeout_ms,
             });
         }
@@ -612,6 +642,7 @@ impl WaitInput {
             window: None,
             value: self.value.clone(),
             value_match,
+            idle_ms: self.idle_ms,
             timeout_ms: self.timeout_ms,
         })
     }
