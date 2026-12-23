@@ -18,11 +18,33 @@ Antigravity can see and use any Windows app through it, and it asks you before a
 - **Shares the PC with you.** It shows a thin teal frame around the window it works in, waits
   while you use the mouse or keyboard, and puts up a "Done" notice when a task finishes.
 
-Windows 10 or 11, 64-bit. Tested on Windows 11.
+Windows 10 or 11, 64-bit (x64 and ARM64). Tested on Windows 11.
+
+## Demo
+
+<!-- DEMO: Director's v1.1.0 video/GIF goes here -->
 
 ## Install
 
-1. Download `winwright-<version>-windows-x64.zip` from
+**PowerShell one-liner (recommended):**
+
+```powershell
+irm https://raw.githubusercontent.com/Nexace/Winwright/main/scripts/install.ps1 | iex
+```
+
+It picks `x64` or `arm64`, verifies the release SHA-256, installs to `%LOCALAPPDATA%\Winwright\bin`,
+and adds it to your user `PATH`. Then run `winwright doctor` and `winwright setup`
+(`winwright setup` copies itself to `%LOCALAPPDATA%\Programs\Winwright` and registers your AI apps).
+
+**winget** (once accepted into `microsoft/winget-pkgs`):
+
+```powershell
+winget install Nexace.Winwright
+```
+
+**Manual download:**
+
+1. Download `winwright-<version>-windows-x64.zip` (or `winwright-<version>-windows-arm64.zip`) from
    [Releases](https://github.com/Nexace/winwright/releases) and unzip it.
 2. Run `winwright setup` in that folder (in Terminal: `.\winwright setup`). It copies itself to
    `%LOCALAPPDATA%\Programs\Winwright` and registers itself in every AI app it finds (Claude
@@ -103,9 +125,26 @@ need `allowShell`; the emergency stop ends them all), `process_terminate`
 edited file goes to the Recycle Bin first, and secret files such as keys and `.env` ask first),
 `shell_execute` (off by default), `memory_save`, `memory_recall`.
 
-**Check your PC.** `winwright doctor` lists every monitor with its size and scaling, draws a
-small box on each and checks it lands exactly in place and shows in a screenshot, then checks
-UI Automation and the click watcher. Run it once after installing, and after adding a monitor.
+**Check your PC.** `winwright doctor` reports OS version & DPI awareness, UI Automation
+(including the desktop root element), Windows Graphics Capture support, installed Windows OCR
+language packs, `winwright serve` daemon status, detected MCP client configs, every monitor's
+size and scaling, an overlay + screenshot check on each monitor, and the click watcher. Add
+`--json` for structured output (`{"ok": bool, "checks": [...]}`); warnings exit 0 and only
+failures exit non-zero. Run it once after installing, and after adding a monitor.
+
+**Event-driven waits.** `winwright wait` wakes immediately on UI Automation events (with bounded
+polling fallback) instead of fixed sleeps:
+
+```powershell
+winwright wait --window "Notepad" --state appear
+winwright wait --process notepad.exe --state focus
+winwright wait --window "Notepad" --role Button --name Save --state enabled
+winwright wait --window "Notepad" --text "Saved"
+winwright wait --window "Notepad" --idle-ms 500 --timeout-ms 10000
+```
+
+The legacy positional form (`winwright wait exists --role Button --name Save`,
+`winwright wait window-open --window Notepad`) keeps working.
 
 **Safety.** Before anything risky (deleting, spending money, changing security, closing
 programs, running commands) Winwright shows its own Allow/Deny dialog, which only your real
@@ -130,6 +169,21 @@ each report is also copied to Notion. `WINWRIGHT_MEMORY=0` turns memory off.
 **Outside content.** A client that knows when its conversation read a web page can say so
 with `winwright mcp --taint-file <path>` (it creates the file then); from that point every
 desktop change needs your yes. Apps that do not do this get the normal rules.
+
+## What's new in 1.1.0
+
+- **Structured `winwright doctor`.** Checks OS version/build, DPI awareness, UI Automation
+  initialization and desktop root element, WGC support, installed OCR language packs,
+  `winwright serve` daemon status (including stale `daemon.json`), detected MCP client configs,
+  plus monitor/overlay/screenshot/click-watcher checks. Supports `--json` and exits non-zero only
+  on failures (warnings exit 0).
+- **Event-driven `winwright wait` flags & UI idle.** Adds flag-style waits (`--state
+  appear|disappear|focus|enabled`, `--text <substring>`, `--idle-ms <ms>`) with `--timeout-ms`
+  defaulting to 10000, while keeping legacy positional states. MCP `desktop_wait_for` adds
+  `window-focused` and `idle` (`idleMs`).
+- **Windows ARM64 releases, PowerShell installer & winget.** Releases build both `windows-x64`
+  and `windows-arm64` archives with per-arch SHA-256 checksums and multi-arch winget manifests.
+  Adds `scripts/install.ps1` and gated SignPath Foundation OSS signing (`docs/SIGNING.md`).
 
 ## What's new in 1.0.0
 
