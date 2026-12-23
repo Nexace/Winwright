@@ -89,16 +89,23 @@ pub enum Command {
     UnwatchPointer {
         id: u64,
     },
+    SetKillSwitch {
+        callback: Option<crate::pointer::KillCallback>,
+        reply: SyncSender<WinwrightResult<()>>,
+    },
     Shutdown,
 }
 
-/// Lock-free flags shared between the handles and the UI thread.
+/// Lock-free flags and host liveness guard shared between the handles and the UI thread.
 #[derive(Default)]
 pub struct Signals {
     /// A wake message is queued and not yet handled, so senders need not post another.
     pub wake_pending: AtomicBool,
     /// `Show` commands queued but not yet handled (bounds the mailbox, spec §45).
     pub pending_shows: AtomicUsize,
+    /// `true` while the host window is live; cleared before `DestroyWindow(host)` so callers
+    /// holding this mutex never post to a destroyed or recycled HWND.
+    pub host_alive: std::sync::Mutex<bool>,
 }
 
 struct Overlay {
@@ -215,6 +222,7 @@ fn setup(rx: Receiver<Command>, signals: Arc<Signals>) -> WinwrightResult<HWND> 
         )
     }
     .map_err(|e| platform("CreateWindowExW(host)", &e))?;
+    *crate::lock(&signals.host_alive) = true;
     STATE.with(|cell| {
         *cell.borrow_mut() = Some(UiState {
             rx,
@@ -474,6 +482,9 @@ impl UiState {
                 let _ = reply.send(crate::pointer::watch(self.hinstance, id, watcher));
             }
             Command::UnwatchPointer { id } => crate::pointer::unwatch(id),
+            Command::SetKillSwitch { callback, reply } => {
+                let _ = reply.send(crate::pointer::set_kill_switch(self.hinstance, callback));
+            }
             Command::Shutdown => {}
         }
     }
@@ -671,8 +682,11 @@ impl UiState {
         }
         self.hotkeys.clear();
         let host = self.host;
+        let signals = Arc::clone(&self.signals);
         // Dropping the receiver makes later sends fail before they could post to `host`.
         drop(self);
+        // Signal dead before destroying the window so `UiThread::wake` never posts after this.
+        *crate::lock(&signals.host_alive) = false;
         // SAFETY: `host` was created by this thread and is destroyed exactly once.
         let _ = unsafe { DestroyWindow(host) };
     }

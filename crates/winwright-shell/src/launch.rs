@@ -192,7 +192,14 @@ pub(crate) fn plan(request: &LaunchRequest) -> WinwrightResult<Plan> {
             }
             // A Store app ("WhatsApp", "Photos"): no program file; activated by its id.
             Some(Named::App(id)) => (Target::App(id), request.args.clone(), None),
-            None => return Err(not_found),
+            None => match crate::shortcut::builtin_target(app) {
+                Some(fallback) => (
+                    classify(fallback, None)?,
+                    request.args.clone(),
+                    request.working_dir.clone(),
+                ),
+                None => return Err(not_found),
+            },
         },
         Err(e) => return Err(e),
     };
@@ -346,7 +353,17 @@ pub(crate) fn classify(app: &str, working_dir: Option<&Path>) -> WinwrightResult
 
 fn classify_path(path: PathBuf, app: &str) -> WinwrightResult<Target> {
     match std::fs::metadata(&path) {
-        Ok(meta) if meta.is_dir() => Ok(Target::Shell(path.into_os_string())),
+        Ok(meta) if meta.is_dir() => {
+            if on_network(&path) {
+                return Err(remote_executable(&path));
+            }
+            let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if on_network(&canonical) {
+                return Err(remote_executable(&canonical));
+            }
+            let target = preferred_path(path, strip_verbatim(canonical));
+            Ok(Target::Shell(target.into_os_string()))
+        }
         Ok(_) => classify_file(path),
         Err(_)
             if path.extension().is_none()
@@ -365,14 +382,56 @@ fn classify_file(path: PathBuf) -> WinwrightResult<Target> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     check_extension(&name)?;
-    if is_executable(&name) {
-        if on_network(&path) {
-            return Err(remote_executable(&path));
-        }
-        Ok(Target::Process(path))
-    } else {
-        Ok(Target::Shell(path.into_os_string()))
+    if on_network(&path) {
+        return Err(remote_executable(&path));
     }
+    // Resolve symlinks/junctions so neither alias nor target can bypass policy or network checks.
+    let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    if on_network(&canonical) {
+        return Err(remote_executable(&canonical));
+    }
+    let canonical = strip_verbatim(canonical);
+    let canon_name = canonical
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    check_extension(&canon_name)?;
+    let target = preferred_path(path, canonical);
+    if is_executable(&name) || is_executable(&canon_name) {
+        Ok(Target::Process(target))
+    } else {
+        Ok(Target::Shell(target.into_os_string()))
+    }
+}
+
+/// Keeps `original` when `canonical` differs only in ASCII casing (e.g. `system32` vs
+/// `System32` from `GetSystemDirectoryW`), while keeping resolved symlink/junction/8.3 targets.
+fn preferred_path(original: PathBuf, canonical: PathBuf) -> PathBuf {
+    if original
+        .to_str()
+        .zip(canonical.to_str())
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+    {
+        original
+    } else {
+        canonical
+    }
+}
+
+/// Drops `\\?\` from drive paths and turns `\\?\UNC\` back into `\\`, keeping paths readable.
+pub(crate) fn strip_verbatim(path: PathBuf) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\")
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        return PathBuf::from(rest);
+    }
+    path
 }
 
 fn is_executable(name: &str) -> bool {
@@ -865,17 +924,19 @@ mod tests {
             std::fs::write(file, b"x").unwrap();
         }
 
+        let expected_dir = strip_verbatim(std::fs::canonicalize(&scratch.0).unwrap());
+        let expected_doc = expected_dir.join("notes.txt");
         assert_eq!(
             classify(scratch.0.to_str().unwrap(), None).unwrap(),
-            Target::Shell(scratch.0.clone().into_os_string())
+            Target::Shell(expected_dir.clone().into_os_string())
         );
         assert_eq!(
             classify(doc.to_str().unwrap(), None).unwrap(),
-            Target::Shell(doc.clone().into_os_string())
+            Target::Shell(expected_doc.clone().into_os_string())
         );
         assert_eq!(
             classify("notes.txt", Some(&scratch.0)).unwrap(),
-            Target::Shell(doc.clone().into_os_string())
+            Target::Shell(expected_doc.into_os_string())
         );
         for blocked in [&script, &installer, &shortcut, &web_shortcut, &unknown] {
             let err = classify(blocked.to_str().unwrap(), None).unwrap_err();
@@ -1087,5 +1148,39 @@ mod tests {
     fn bare_shell_scheme_is_blocked() {
         let err = classify("shell:", None).unwrap_err();
         assert_eq!(err.code(), ErrorCode::ActionBlocked, "{err}");
+    }
+
+    #[test]
+    fn strip_verbatim_preserves_drive_and_unc_paths() {
+        assert_eq!(
+            strip_verbatim(PathBuf::from(r"\\?\C:\Windows\notepad.exe")),
+            PathBuf::from(r"C:\Windows\notepad.exe")
+        );
+        assert_eq!(
+            strip_verbatim(PathBuf::from(r"\\?\UNC\srv\share\a.exe")),
+            PathBuf::from(r"\\srv\share\a.exe")
+        );
+        assert_eq!(
+            strip_verbatim(PathBuf::from(r"C:\Windows\notepad.exe")),
+            PathBuf::from(r"C:\Windows\notepad.exe")
+        );
+    }
+
+    #[test]
+    fn preferred_path_preserves_casing_only_when_same_target() {
+        assert_eq!(
+            preferred_path(
+                PathBuf::from(r"C:\Windows\system32\notepad.exe"),
+                PathBuf::from(r"C:\Windows\System32\notepad.exe")
+            ),
+            PathBuf::from(r"C:\Windows\system32\notepad.exe")
+        );
+        assert_eq!(
+            preferred_path(
+                PathBuf::from(r"C:\links\notepad.exe"),
+                PathBuf::from(r"C:\Windows\System32\notepad.exe")
+            ),
+            PathBuf::from(r"C:\Windows\System32\notepad.exe")
+        );
     }
 }

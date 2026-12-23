@@ -44,6 +44,7 @@ pub fn available() -> Option<Release> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone()
+        .filter(|r| is_valid_release_url(&r.url))
 }
 
 /// Sets what the menu offers; true when that changed.
@@ -82,14 +83,25 @@ fn newer(tag: &str, current: &str) -> bool {
     matches!((version(tag), version(current)), (Some(a), Some(b)) if a > b)
 }
 
+/// True when `url` is a plain HTTPS link under `https://github.com/Nexace/Winwright/`.
+pub fn is_valid_release_url(url: &str) -> bool {
+    const PREFIX: &str = "https://github.com/";
+    const REPO: &str = "nexace/winwright/";
+    url.chars().all(|c| c.is_ascii_graphic())
+        && !url.contains('\\')
+        && url
+            .strip_prefix(PREFIX)
+            .and_then(|rest| rest.get(..REPO.len()))
+            .is_some_and(|repo| repo.eq_ignore_ascii_case(REPO))
+}
+
 /// The release a `releases/latest` answer names, when it is newer than `current` and its page
-/// is a plain github.com link (it is opened in the browser).
+/// is a plain link to this repository on github.com (it is opened in the browser).
 fn release_of(body: &[u8], current: &str) -> Option<Release> {
     let v: serde_json::Value = serde_json::from_slice(body).ok()?;
     let tag = v.get("tag_name")?.as_str()?;
     let url = v.get("html_url")?.as_str()?;
-    let plain = url.starts_with("https://github.com/") && url.chars().all(|c| c.is_ascii_graphic());
-    (plain && newer(tag, current)).then(|| Release {
+    (is_valid_release_url(url) && newer(tag, current)).then(|| Release {
         tag: tag.to_owned(),
         url: url.to_owned(),
     })
@@ -171,7 +183,9 @@ pub fn start(
                         }
                         write_state(&file, &state);
                     }
-                    offer = state.latest.filter(|r| newer(&r.tag, current));
+                    offer = state
+                        .latest
+                        .filter(|r| newer(&r.tag, current) && is_valid_release_url(&r.url));
                 }
                 if set_available(offer) {
                     refresh();
@@ -235,7 +249,10 @@ mod tests {
         assert_eq!(release_of(body("v0.2.0", page).as_bytes(), "0.2.0"), None);
         for url in [
             "https://evil.example/x",
-            "https://github.com/a b",
+            "https://github.com/other/repo/releases/tag/v9.0.0",
+            "https://github.com/Nexace/winwright-evil/releases/tag/v9.0.0",
+            "https://github.com/Nexace/winwright/a b",
+            "https://github.com/Nexace/winwright\\evil",
             "file:///C:/x",
         ] {
             assert_eq!(
@@ -243,7 +260,11 @@ mod tests {
                 None,
                 "{url}"
             );
+            assert!(!is_valid_release_url(url), "{url}");
         }
+        assert!(is_valid_release_url(
+            "https://github.com/Nexace/Winwright/releases/tag/v1.0.0"
+        ));
         assert_eq!(release_of(b"not json", "0.2.0"), None);
         assert_eq!(
             Release {

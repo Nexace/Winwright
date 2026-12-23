@@ -10,7 +10,7 @@ mod props;
 mod worker;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use tokio::sync::{mpsc, oneshot};
@@ -31,6 +31,7 @@ pub struct UiaBackend {
     epoch: u64,
     events: tokio::sync::watch::Receiver<u64>,
     listeners: Arc<AtomicUsize>,
+    events_complete: Arc<AtomicBool>,
 }
 
 fn unavailable() -> WinwrightError {
@@ -48,7 +49,12 @@ impl UiaBackend {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (events_tx, events) = tokio::sync::watch::channel(0u64);
         let listeners = Arc::new(AtomicUsize::new(0));
-        let event_state = worker::EventState::new(Arc::new(events_tx), Arc::clone(&listeners));
+        let events_complete = Arc::new(AtomicBool::new(false));
+        let event_state = worker::EventState::new(
+            Arc::new(events_tx),
+            Arc::clone(&listeners),
+            Arc::clone(&events_complete),
+        );
         std::thread::Builder::new()
             .name(format!("winwright-uia-{epoch}"))
             .stack_size(8 * 1024 * 1024)
@@ -63,6 +69,7 @@ impl UiaBackend {
             epoch,
             events,
             listeners,
+            events_complete,
         })
     }
 
@@ -99,8 +106,27 @@ impl UiaBackend {
             () = &mut deadline_sleep => return Err(timeout()),
         }
         tokio::select! {
-            result = rx => result.map_err(|_| unavailable())?,
-            () = ctx.cancel.cancelled() => Err(WinwrightError::Cancelled),
+            result = rx => match result {
+                Ok(res) => res,
+                Err(_) if mutating && ctx.cancel.is_cancelled() => Err(WinwrightError::ActionOutcomeUnknown {
+                    operation: operation.to_owned(),
+                    reason: "cancelled after dispatch; the action may have run".to_owned(),
+                }),
+                Err(_) if mutating => Err(WinwrightError::ActionOutcomeUnknown {
+                    operation: operation.to_owned(),
+                    reason: "the automation worker stopped after dispatch; the action may have run".to_owned(),
+                }),
+                Err(_) if ctx.cancel.is_cancelled() => Err(WinwrightError::Cancelled),
+                Err(_) => Err(unavailable()),
+            },
+            () = ctx.cancel.cancelled() => Err(if mutating {
+                WinwrightError::ActionOutcomeUnknown {
+                    operation: operation.to_owned(),
+                    reason: "cancelled after dispatch; the action may have run".to_owned(),
+                }
+            } else {
+                WinwrightError::Cancelled
+            }),
             () = &mut deadline_sleep => Err(if mutating {
                 WinwrightError::ActionOutcomeUnknown {
                     operation: operation.to_owned(),
@@ -131,6 +157,12 @@ impl UiAutomationBackend for UiaBackend {
             // A lost message is harmless: the worker reconciles after every command.
             let _ = tx.try_send(Command::SyncEvents);
         }))
+    }
+
+    fn event_generation(&self) -> Option<u64> {
+        self.events_complete
+            .load(Ordering::Acquire)
+            .then(|| *self.events.borrow())
     }
 
     fn capture_tree<'a>(
@@ -225,6 +257,7 @@ mod tests {
             epoch: 1,
             events,
             listeners: Arc::new(AtomicUsize::new(0)),
+            events_complete: Arc::new(AtomicBool::new(false)),
         };
         (backend, rx)
     }
@@ -263,6 +296,26 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code(), ErrorCode::Timeout, "{err}");
+    }
+
+    #[tokio::test]
+    async fn dispatched_action_cancelled_is_outcome_unknown() {
+        let (uia, mut rx) = stalled(4);
+        let cancel = CancellationToken::new();
+        let op_ctx = OperationContext::new(
+            SessionId::parse("uia-tests").unwrap(),
+            Duration::from_secs(5),
+            cancel.clone(),
+        );
+        let task = tokio::spawn(async move {
+            uia.execute_pattern(KEY, UiPatternAction::Invoke, &op_ctx)
+                .await
+        });
+        // Wait until the worker receives the command before cancelling.
+        assert!(matches!(rx.recv().await, Some(Command::Execute { .. })));
+        cancel.cancel();
+        let err = task.await.unwrap().unwrap_err();
+        assert_eq!(err.code(), ErrorCode::ActionOutcomeUnknown, "{err}");
     }
 
     #[tokio::test]

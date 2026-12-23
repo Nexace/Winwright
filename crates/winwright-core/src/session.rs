@@ -13,12 +13,28 @@ use winwright_contracts::{WinwrightError, WinwrightResult};
 
 use crate::refs::RefTable;
 
+/// Last rendered snapshot for a window set, paired with the UIA event generation observed
+/// before walking so unchanged `diff=true` snapshots can skip a full re-walk safely.
+pub(crate) struct CachedSnapshot {
+    pub(crate) generation: u64,
+    pub(crate) lines: Vec<crate::diff::Line>,
+    pub(crate) event_gen: Option<u64>,
+    pub(crate) worker_epoch: u64,
+    pub(crate) node_count: u32,
+    pub(crate) truncated: bool,
+    pub(crate) options_key: u64,
+    pub(crate) window_titles: Vec<(u64, String)>,
+    pub(crate) first_root_ref: String,
+}
+
 #[derive(Default)]
 pub struct SessionState {
     pub generation: u64,
     pub refs: RefTable,
-    /// Last rendered snapshot per window set, for diffs: key -> (generation, lines).
-    pub snapshots: HashMap<String, (u64, Vec<crate::diff::Line>)>,
+    /// Last rendered snapshot per window set, for diffs.
+    pub(crate) snapshots: HashMap<String, CachedSnapshot>,
+    /// Keeps UIA event handlers attached across snapshots for event-driven diffing.
+    pub(crate) snapshot_events: Option<winwright_contracts::backend::EventSubscription>,
 }
 
 pub struct Session {

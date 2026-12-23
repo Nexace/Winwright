@@ -6,24 +6,30 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::c_void;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::*;
-use windows::core::Interface;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumChildWindows, GetClassNameW, OBJID_CLIENT, SMTO_ABORTIFHUNG, SendMessageTimeoutW,
+    WM_GETOBJECT,
+};
+use windows::core::{BOOL, Interface};
 use winwright_contracts::backend::{
     ElementKey, InspectTarget, TreeRoot, UiActionOutcome, UiInspection, UiNode, UiPatternAction,
     UiProps, UiTree, UiTreeRequest,
 };
+use winwright_contracts::element::{ControlRole, ExpandState, UiPattern};
+use winwright_contracts::geometry::PhysicalPoint;
 use winwright_contracts::{WinwrightError, WinwrightResult};
 
 use crate::com::{ComApartment, platform};
 use crate::patterns;
-use crate::props::{cache_request, read_props, read_value, skip_children};
+use crate::props::{cache_request, prune_early, read_props, read_value, skip_children};
 
 /// HRESULT meaning "the element went away", which is expected mid-walk.
 const UIA_E_ELEMENTNOTAVAILABLE_HR: i32 = UIA_E_ELEMENTNOTAVAILABLE as i32;
@@ -67,14 +73,20 @@ pub enum Command {
 pub struct EventState {
     pub tx: Arc<tokio::sync::watch::Sender<u64>>,
     pub listeners: Arc<AtomicUsize>,
+    pub complete: Arc<AtomicBool>,
     subscribed: bool,
 }
 
 impl EventState {
-    pub fn new(tx: Arc<tokio::sync::watch::Sender<u64>>, listeners: Arc<AtomicUsize>) -> Self {
+    pub fn new(
+        tx: Arc<tokio::sync::watch::Sender<u64>>,
+        listeners: Arc<AtomicUsize>,
+        complete: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             tx,
             listeners,
+            complete,
             subscribed: false,
         }
     }
@@ -88,7 +100,8 @@ impl EventState {
 
     /// Attaches or detaches to match the listener count. A partial subscription (some
     /// handlers failed to register) still counts as attached, so what did register is removed
-    /// when the last listener leaves and is never registered twice meanwhile.
+    /// when the last listener leaves and is never registered twice meanwhile; `complete` stays
+    /// `false` so diffing falls back to a full re-walk.
     fn reconcile_with(
         &mut self,
         subscribe: impl FnOnce(Arc<tokio::sync::watch::Sender<u64>>) -> bool,
@@ -97,9 +110,11 @@ impl EventState {
         let want = self.listeners.load(Ordering::Acquire) > 0;
         if want && !self.subscribed {
             let complete = subscribe(Arc::clone(&self.tx));
+            self.complete.store(complete, Ordering::Release);
             self.subscribed = true;
             tracing::debug!(complete, "UIA events attached");
         } else if !want && self.subscribed {
+            self.complete.store(false, Ordering::Release);
             unsubscribe();
             self.subscribed = false;
             tracing::debug!("UIA events detached");
@@ -326,8 +341,9 @@ impl Worker {
             let cache_children = cache_request(
                 &automation,
                 TreeScope(TreeScope_Element.0 | TreeScope_Children.0),
+                false,
             )?;
-            let cache_element = cache_request(&automation, TreeScope_Element)?;
+            let cache_element = cache_request(&automation, TreeScope_Element, true)?;
             let walker = automation
                 .ControlViewWalker()
                 .map_err(|e| platform("ControlViewWalker", &e))?;
@@ -363,7 +379,7 @@ impl Worker {
         // SAFETY: COM call on an element owned by this thread.
         let fresh = unsafe { el.BuildUpdatedCache(&self.cache_element) }
             .map_err(|e| patterns::action_error("refresh", &format!("slot {}", key.slot), &e))?;
-        let mut props = read_props(&fresh);
+        let mut props = read_props(&fresh, true);
         read_value(&fresh, &mut props);
         self.slots.replace(key, fresh.clone());
         Ok((fresh, props))
@@ -379,7 +395,13 @@ impl Worker {
         action: &UiPatternAction,
     ) -> WinwrightResult<UiActionOutcome> {
         let (el, props) = self.fresh(key)?;
-        let output = patterns::execute(&el, &props, action)?;
+        let mut output = patterns::execute(&el, &props, action)?;
+        if matches!(action, UiPatternAction::ClickablePoint)
+            && matches!(props.role, ControlRole::ListItem | ControlRole::DataItem)
+            && let Some(point) = self.explorer_row_point(&el, &props)
+        {
+            output.point = Some(point);
+        }
         // Read-only operations report the state we already have; mutating ones re-read.
         let props_after = match action {
             UiPatternAction::GetText { .. } | UiPatternAction::ClickablePoint => Some(props),
@@ -387,7 +409,7 @@ impl Worker {
             _ => unsafe { el.BuildUpdatedCache(&self.cache_element) }
                 .ok()
                 .map(|updated| {
-                    let mut p = read_props(&updated);
+                    let mut p = read_props(&updated, true);
                     read_value(&updated, &mut p);
                     self.slots.replace(key, updated);
                     p
@@ -400,10 +422,114 @@ impl Worker {
         })
     }
 
+    /// For Explorer/details-view rows, resolves a click point in the Name column instead of
+    /// the row center.
+    fn explorer_row_point(
+        &self,
+        el: &IUIAutomationElement,
+        props: &UiProps,
+    ) -> Option<PhysicalPoint> {
+        let looks_wide = props
+            .bounds
+            .is_some_and(|b| b.width() >= 250 && b.height() <= 64);
+        if !looks_wide && !props.class_name.eq_ignore_ascii_case("UIItem") {
+            return None;
+        }
+        // SAFETY: COM calls on a live element owned by this thread.
+        let cached = unsafe { el.BuildUpdatedCache(&self.cache_children) }.ok()?;
+        // SAFETY: reads the client-side cache of a live element owned by this thread.
+        let children = unsafe { cached.GetCachedChildren() }.ok()?;
+        // SAFETY: reads length from the cached element array owned by this thread.
+        let len = unsafe { children.Length() }.unwrap_or(0).max(0) as usize;
+        if len == 0 {
+            return None;
+        }
+        let mut name_cell = None;
+        let mut details_cells = 0usize;
+        for i in 0..len.min(32) {
+            // SAFETY: index is within `Length()`.
+            let Ok(child) = (unsafe { children.GetElement(i as i32) }) else {
+                continue;
+            };
+            let cp = read_props(&child, false);
+            if cp
+                .automation_id
+                .eq_ignore_ascii_case("System.ItemNameDisplay")
+                || cp.name.eq_ignore_ascii_case("Name")
+            {
+                name_cell = cp.bounds;
+                if name_cell.is_some() {
+                    break;
+                }
+            }
+            if cp.has_pattern(UiPattern::GridItem)
+                || cp.has_pattern(UiPattern::TableItem)
+                || cp.automation_id.eq_ignore_ascii_case("System.DateModified")
+                || cp.name.eq_ignore_ascii_case("Date modified")
+            {
+                details_cells += 1;
+            }
+        }
+        patterns::row_click_point(
+            props.bounds,
+            name_cell,
+            details_cells >= 2 || props.class_name.eq_ignore_ascii_case("UIItem"),
+        )
+    }
+
     fn capture(&mut self, request: &UiTreeRequest, deadline: &Deadline) -> WinwrightResult<UiTree> {
         if deadline.cancel.is_cancelled() {
             return Err(WinwrightError::Cancelled);
         }
+        let chromium_hwnd = match request.root {
+            TreeRoot::Window(hwnd) => {
+                let h = HWND(hwnd as usize as *mut c_void);
+                is_chromium_window(h).then_some(h)
+            }
+            _ => None,
+        };
+        let mut tree = self.capture_once(request, deadline)?;
+        if let Some(hwnd) = chromium_hwnd
+            && needs_chromium_wake(&tree)
+        {
+            wake_chromium_accessibility(hwnd);
+            for delay_ms in [150u64, 250, 350] {
+                if deadline.cancel.is_cancelled() || Instant::now() >= deadline.at {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                if deadline.cancel.is_cancelled() || Instant::now() >= deadline.at {
+                    break;
+                }
+                let old_keys = {
+                    let mut ks = Vec::new();
+                    collect_keys(&tree.root, &mut ks);
+                    ks
+                };
+                match self.capture_once(request, deadline) {
+                    Ok(next) => {
+                        self.release(&old_keys);
+                        tree = next;
+                        if !needs_chromium_wake(&tree) {
+                            break;
+                        }
+                    }
+                    Err(WinwrightError::Cancelled) => {
+                        self.release(&old_keys);
+                        return Err(WinwrightError::Cancelled);
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        Ok(tree)
+    }
+
+    fn capture_once(
+        &mut self,
+        request: &UiTreeRequest,
+        deadline: &Deadline,
+    ) -> WinwrightResult<UiTree> {
         // SAFETY: COM calls on interfaces owned by this thread.
         let root = unsafe {
             match request.root {
@@ -437,10 +563,12 @@ impl Worker {
             seen: HashSet::new(),
         };
         let mark = self.slots.mark();
-        let root = self.walk(root, None, 0, &mut walk).inspect_err(|_| {
-            // A cancelled or failed walk drops its partial tree: free the slots it stored.
-            self.slots.release_since(mark);
-        })?;
+        let root = self
+            .walk(root, None, 0, false, &mut walk)
+            .inspect_err(|_| {
+                // A cancelled or failed walk drops its partial tree: free the slots it stored.
+                self.slots.release_since(mark);
+            })?;
         Ok(UiTree {
             root,
             node_count: walk.count,
@@ -456,14 +584,21 @@ impl Worker {
         el: IUIAutomationElement,
         known: Option<UiProps>,
         depth: u32,
+        in_expanded_popup: bool,
         walk: &mut Walk,
     ) -> WinwrightResult<UiNode> {
-        let mut props = known.unwrap_or_else(|| read_props(&el));
+        let mut props = known.unwrap_or_else(|| read_props(&el, false));
         read_value(&el, &mut props);
         walk.count += 1;
         if !props.runtime_id.is_empty() {
             walk.seen.insert(props.runtime_id.clone());
         }
+        let child_expanded_popup = (props.expand_state == Some(ExpandState::Expanded)
+            && matches!(
+                props.role,
+                ControlRole::ComboBox | ControlRole::List | ControlRole::Menu
+            ))
+            || (in_expanded_popup && matches!(props.role, ControlRole::List | ControlRole::Menu));
         let descend = !skip_children(props.role);
         let key = self.store(el.clone());
         let mut node = UiNode {
@@ -497,8 +632,12 @@ impl Worker {
             let Ok(child) = (unsafe { children.GetElement(i as i32) }) else {
                 continue;
             };
-            let child_props = read_props(&child);
-            if child_props.offscreen && !walk.request.include_offscreen {
+            let child_props = read_props(&child, false);
+            if prune_early(
+                &child_props,
+                walk.request.include_offscreen,
+                child_expanded_popup,
+            ) {
                 continue;
             }
             if !child_props.runtime_id.is_empty() && walk.seen.contains(&child_props.runtime_id) {
@@ -521,8 +660,13 @@ impl Worker {
                     }
                 }
             };
-            node.children
-                .push(self.walk(child, Some(child_props), depth + 1, walk)?);
+            node.children.push(self.walk(
+                child,
+                Some(child_props),
+                depth + 1,
+                child_expanded_popup,
+                walk,
+            )?);
         }
         // `children_total` is the provider's own count (offscreen and uncaptured included);
         // only the node budget, depth limit, or deadline mark the whole tree truncated.
@@ -555,7 +699,7 @@ impl Worker {
                     .map_err(|e| rebuild_error(key, &e))?,
             }
         };
-        let mut props = read_props(&el);
+        let mut props = read_props(&el, true);
         read_value(&el, &mut props);
 
         let mut ancestors = Vec::new();
@@ -576,7 +720,7 @@ impl Worker {
             if is_root {
                 break;
             }
-            ancestors.push(read_props(&parent));
+            ancestors.push(read_props(&parent, true));
             current = parent;
         }
         ancestors.reverse();
@@ -586,6 +730,147 @@ impl Worker {
             props,
             ancestors,
         })
+    }
+}
+
+fn hwnd_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    // SAFETY: `buf` is a writable buffer of length 256.
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+fn window_process_name(hwnd: HWND) -> String {
+    let mut pid: u32 = 0;
+    // SAFETY: reads the owning process id into a local u32.
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 {
+        return String::new();
+    }
+    // SAFETY: opens the process only for its image name and closes the handle immediately.
+    let Ok(proc_handle) = (unsafe {
+        windows::Win32::System::Threading::OpenProcess(
+            windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        )
+    }) else {
+        return String::new();
+    };
+    let mut buf = [0u16; 260];
+    let mut len = buf.len() as u32;
+    // SAFETY: `proc_handle` is a live handle from OpenProcess and `buf` is writable for `len` u16s.
+    let ok = unsafe {
+        windows::Win32::System::Threading::QueryFullProcessImageNameW(
+            proc_handle,
+            windows::Win32::System::Threading::PROCESS_NAME_FORMAT(0),
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .is_ok();
+    // SAFETY: closes the handle returned by OpenProcess above.
+    let _ = unsafe { windows::Win32::Foundation::CloseHandle(proc_handle) };
+    if !ok {
+        return String::new();
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    full.rsplit(['\\', '/']).next().unwrap_or(&full).to_owned()
+}
+
+/// True for known Chromium/Electron process names whose UIA document tree may start lazy.
+fn is_chromium_process_name(name: &str) -> bool {
+    let stem = name
+        .trim()
+        .to_ascii_lowercase()
+        .strip_suffix(".exe")
+        .unwrap_or(&name.trim().to_ascii_lowercase())
+        .to_owned();
+    matches!(
+        stem.as_str(),
+        "chrome"
+            | "msedge"
+            | "code"
+            | "electron"
+            | "discord"
+            | "slack"
+            | "brave"
+            | "vivaldi"
+            | "opera"
+            | "spotify"
+            | "teams"
+            | "ms-teams"
+            | "obsidian"
+            | "notion"
+    )
+}
+
+fn is_chromium_window(hwnd: HWND) -> bool {
+    hwnd_class_name(hwnd).starts_with("Chrome_WidgetWin_")
+        || is_chromium_process_name(&window_process_name(hwnd))
+}
+
+/// True when a Chromium/Electron capture has no `Document` node or only empty `Document`s.
+fn needs_chromium_wake(tree: &UiTree) -> bool {
+    fn scan(node: &UiNode, saw_doc: &mut bool, saw_populated_doc: &mut bool) {
+        if node.props.role == ControlRole::Document {
+            *saw_doc = true;
+            if !node.children.is_empty() || node.children_total > 0 {
+                *saw_populated_doc = true;
+                return;
+            }
+        }
+        for c in &node.children {
+            scan(c, saw_doc, saw_populated_doc);
+            if *saw_populated_doc {
+                return;
+            }
+        }
+    }
+    let (mut saw_doc, mut saw_populated_doc) = (false, false);
+    scan(&tree.root, &mut saw_doc, &mut saw_populated_doc);
+    !saw_doc || !saw_populated_doc
+}
+
+unsafe extern "system" fn collect_render_hosts(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: `lparam` points to a live `Vec<HWND>` for the duration of `EnumChildWindows`.
+    let out = unsafe { &mut *(lparam.0 as *mut Vec<HWND>) };
+    if out.len() < 8 && hwnd_class_name(hwnd).contains("RenderWidgetHost") {
+        out.push(hwnd);
+    }
+    BOOL::from(true)
+}
+
+/// Wakes a background Chromium/Electron renderer's accessibility tree without focusing it.
+fn wake_chromium_accessibility(hwnd: HWND) {
+    let mut targets: Vec<HWND> = Vec::new();
+    // SAFETY: `targets` outlives the synchronous `EnumChildWindows` call.
+    let _ = unsafe {
+        EnumChildWindows(
+            Some(hwnd),
+            Some(collect_render_hosts),
+            LPARAM(&mut targets as *mut Vec<HWND> as isize),
+        )
+    };
+    if targets.is_empty() {
+        targets.push(hwnd);
+    }
+    for target in targets {
+        let mut ignored: usize = 0;
+        // SAFETY: sends WM_GETOBJECT with OBJID_CLIENT and a short timeout so hung apps abort.
+        let _ = unsafe {
+            SendMessageTimeoutW(
+                target,
+                WM_GETOBJECT,
+                WPARAM(0),
+                LPARAM(OBJID_CLIENT.0 as isize),
+                SMTO_ABORTIFHUNG,
+                250,
+                Some(&mut ignored),
+            )
+        };
     }
 }
 
@@ -641,8 +926,10 @@ mod tests {
     #[test]
     fn partial_event_subscription_is_detached_and_never_duplicated() {
         let listeners = Arc::new(AtomicUsize::new(1));
+        let complete = Arc::new(AtomicBool::new(false));
         let (tx, _rx) = tokio::sync::watch::channel(0);
-        let mut events = EventState::new(Arc::new(tx), Arc::clone(&listeners));
+        let mut events =
+            EventState::new(Arc::new(tx), Arc::clone(&listeners), Arc::clone(&complete));
         let (subscribed, unsubscribed) = (Cell::new(0), Cell::new(0));
         let reconcile = |events: &mut EventState| {
             events.reconcile_with(
@@ -656,10 +943,83 @@ mod tests {
         reconcile(&mut events);
         reconcile(&mut events);
         assert_eq!(subscribed.get(), 1, "handlers are registered once per wait");
+        assert!(
+            !complete.load(Ordering::Acquire),
+            "partial subscribe stays incomplete"
+        );
         listeners.store(0, Ordering::Release);
         reconcile(&mut events);
         assert_eq!(unsubscribed.get(), 1, "what did register is removed");
         reconcile(&mut events);
         assert_eq!((subscribed.get(), unsubscribed.get()), (1, 1));
+    }
+
+    #[test]
+    fn chromium_process_names_match_common_electron_and_browser_apps() {
+        for name in [
+            "chrome.exe",
+            "MSEdge.EXE",
+            "Code.exe",
+            "electron",
+            "Discord.exe",
+            "Slack.exe",
+            "notion.exe",
+        ] {
+            assert!(is_chromium_process_name(name), "{name}");
+        }
+        assert!(!is_chromium_process_name("notepad.exe"));
+        assert!(!is_chromium_process_name("explorer.exe"));
+    }
+
+    #[test]
+    fn chromium_wake_triggers_only_for_missing_or_empty_document() {
+        let node = |role, children: Vec<UiNode>, total: u32| UiNode {
+            key: ElementKey {
+                worker_epoch: 1,
+                slot: 1,
+            },
+            props: UiProps {
+                role,
+                ..Default::default()
+            },
+            children,
+            children_total: total,
+        };
+        let chrome_only = UiTree {
+            root: node(
+                ControlRole::Window,
+                vec![node(ControlRole::ToolBar, vec![], 0)],
+                1,
+            ),
+            node_count: 2,
+            truncated: false,
+        };
+        assert!(needs_chromium_wake(&chrome_only));
+
+        let empty_doc = UiTree {
+            root: node(
+                ControlRole::Window,
+                vec![node(ControlRole::Document, vec![], 0)],
+                1,
+            ),
+            node_count: 2,
+            truncated: false,
+        };
+        assert!(needs_chromium_wake(&empty_doc));
+
+        let populated_doc = UiTree {
+            root: node(
+                ControlRole::Window,
+                vec![node(
+                    ControlRole::Document,
+                    vec![node(ControlRole::Button, vec![], 0)],
+                    1,
+                )],
+                1,
+            ),
+            node_count: 3,
+            truncated: false,
+        };
+        assert!(!needs_chromium_wake(&populated_doc));
     }
 }

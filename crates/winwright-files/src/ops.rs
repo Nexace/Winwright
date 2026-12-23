@@ -4,19 +4,25 @@ use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, Metadata};
 use std::os::windows::fs::MetadataExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_NOT_SAME_DEVICE};
+use windows::Win32::Foundation::{
+    ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_NOT_SAME_DEVICE, HANDLE,
+};
 use windows::Win32::Storage::FileSystem::{
-    CopyFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_REPARSE_POINT, GetDriveTypeW, MOVE_FILE_FLAGS, MOVEFILE_COPY_ALLOWED,
-    MOVEFILE_REPLACE_EXISTING, MoveFileExW,
+    BY_HANDLE_FILE_INFORMATION, CopyFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, GetDriveTypeW,
+    GetFileInformationByHandle, MOVE_FILE_FLAGS, MOVEFILE_COPY_ALLOWED, MOVEFILE_REPLACE_EXISTING,
+    MoveFileExW,
 };
 use windows::core::PCWSTR;
 use winwright_contracts::backend::OperationContext;
 use winwright_contracts::system::{FileEntry, FileOperation, FileResult};
 use winwright_contracts::{WinwrightError, WinwrightResult};
+use winwright_security::is_secret_path;
 
 use crate::glob::Glob;
 use crate::path::{
@@ -136,6 +142,7 @@ pub(crate) fn is_directory(meta: &Metadata) -> bool {
 
 fn list(path: &Path, include_hidden: bool, ctx: &OperationContext) -> WinwrightResult<FileResult> {
     let dir = resolve_existing(path)?;
+    crate::text::no_hidden_secret(path, &dir)?;
     let meta = fs::metadata(&dir).map_err(|e| missing(&dir, &e))?;
     if !meta.is_dir() {
         return Err(WinwrightError::invalid(format!(
@@ -165,6 +172,7 @@ fn list(path: &Path, include_hidden: bool, ctx: &OperationContext) -> WinwrightR
 
 fn metadata(path: &Path) -> WinwrightResult<FileResult> {
     let resolved = resolve_existing(path)?;
+    crate::text::no_hidden_secret(path, &resolved)?;
     let meta = fs::metadata(&resolved).map_err(|e| missing(&resolved, &e))?;
     Ok(FileResult::Entry {
         entry: file_entry(&resolved, &meta),
@@ -207,6 +215,44 @@ fn stored_or_self(dest: &Path) -> PathBuf {
     }
 }
 
+/// File attributes and hard-link count from an already-opened handle (avoids TOCTOU).
+pub(crate) fn file_info(file: &fs::File) -> WinwrightResult<BY_HANDLE_FILE_INFORMATION> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `file` owns a live handle; `info` is a valid out-parameter.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(|e| platform("GetFileInformationByHandle", &e))?;
+    Ok(info)
+}
+
+/// Refuses to overwrite, append to, or replace a file with multiple hard links.
+pub(crate) fn check_not_hard_linked(path: &Path, verb: &str) -> WinwrightResult<()> {
+    let file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io_platform("open file", &e)),
+    };
+    if file_info(&file)?.nNumberOfLinks > 1 {
+        return Err(WinwrightError::invalid(format!(
+            "{} has multiple hard links; refusing to {verb} it",
+            display(path).display()
+        )));
+    }
+    Ok(())
+}
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Unique sibling temp path next to `dest` for atomic copy/replace operations.
+pub(crate) fn temp_sibling(dest: &Path) -> WinwrightResult<PathBuf> {
+    let name = dest
+        .file_name()
+        .ok_or_else(|| WinwrightError::invalid("the file has no name"))?;
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut temp_name = name.to_owned();
+    temp_name.push(format!(".winwright-{}-{seq}.tmp", std::process::id()));
+    Ok(dest.with_file_name(temp_name))
+}
+
 /// Checks an existing destination before it is replaced.
 fn check_replace(dest: &Path, overwrite: bool) -> WinwrightResult<()> {
     let Ok(existing) = fs::symlink_metadata(dest) else {
@@ -227,6 +273,7 @@ fn check_replace(dest: &Path, overwrite: bool) -> WinwrightResult<()> {
             display(dest).display()
         )));
     }
+    check_not_hard_linked(dest, "replace")?;
     Ok(())
 }
 
@@ -290,17 +337,27 @@ fn copy(
     }
     check_replace(&dest, overwrite)?;
 
-    let (source_w, dest_w) = (wide(&source), wide(&dest));
-    // SAFETY: both paths are NUL-terminated and outlive the call. With `!overwrite` the copy
-    // fails atomically if the destination appeared after the checks above.
-    unsafe {
-        CopyFileW(
-            PCWSTR(source_w.as_ptr()),
-            PCWSTR(dest_w.as_ptr()),
-            !overwrite,
-        )
+    if overwrite {
+        // Copy to a sibling temp file then replace the directory entry so a raced hard link at
+        // `dest` cannot have its linked target overwritten in place.
+        let temp = temp_sibling(&dest)?;
+        let (source_w, temp_w) = (wide(&source), wide(&temp));
+        // SAFETY: both paths are NUL-terminated and outlive the call; `true` fails if `temp` exists.
+        unsafe { CopyFileW(PCWSTR(source_w.as_ptr()), PCWSTR(temp_w.as_ptr()), true) }
+            .map_err(|e| file_error("CopyFileW", &temp, &e))?;
+        let replaced = check_replace(&dest, true)
+            .and_then(|()| move_file(&temp, &dest, MOVEFILE_REPLACE_EXISTING));
+        if let Err(err) = replaced {
+            let _ = fs::remove_file(&temp);
+            return Err(err);
+        }
+    } else {
+        let (source_w, dest_w) = (wide(&source), wide(&dest));
+        // SAFETY: both paths are NUL-terminated and outlive the call. With `true` the copy fails
+        // atomically if the destination appeared after the checks above.
+        unsafe { CopyFileW(PCWSTR(source_w.as_ptr()), PCWSTR(dest_w.as_ptr()), true) }
+            .map_err(|e| file_error("CopyFileW", &dest, &e))?;
     }
-    .map_err(|e| file_error("CopyFileW", &dest, &e))?;
     Ok(FileResult::Path {
         path: display(&dest),
     })
@@ -430,10 +487,16 @@ fn search(
     }
     let limit = max_results.min(MAX_SEARCH_RESULTS);
     let glob = Glob::new(pattern)?;
+    let requested = root;
     let root = resolve_existing(root)?;
+    crate::text::no_hidden_secret(requested, &root)?;
+    let secret_root = is_secret_path(&root);
     let mut results = Vec::new();
     let mut full = false;
     let cut = walk(root, ctx, |path, meta| {
+        if !secret_root && is_secret_path(path) {
+            return Walk::SkipFolder;
+        }
         if glob.matches(&path.file_name().unwrap_or_default().to_string_lossy()) {
             if results.len() == limit {
                 full = true;
@@ -713,5 +776,49 @@ mod tests {
         let err = result.unwrap_err();
         assert_eq!(err.code(), winwright_contracts::ErrorCode::ActionBlocked);
         assert_eq!(content, "original");
+    }
+
+    #[test]
+    fn hard_linked_file_refuses_overwrite_and_append() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            r"..\..\target\winwright-files-hardlink-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let dir = fs::canonicalize(&dir).unwrap();
+        let src = dir.join("src.txt");
+        let original = dir.join("original.txt");
+        let alias = dir.join("alias.txt");
+        fs::write(&src, "new").unwrap();
+        fs::write(&original, "keep").unwrap();
+        if let Err(err) = fs::hard_link(&original, &alias) {
+            eprintln!("cannot create hard link in this environment ({err}); skipping");
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let copy_err = copy(&src, &alias, true, &Protected::default()).unwrap_err();
+        let append_err = text::write(
+            &alias,
+            "more",
+            winwright_contracts::system::WriteMode::Append,
+            &Protected::default(),
+        )
+        .unwrap_err();
+        let content = fs::read_to_string(&original).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            copy_err.code(),
+            winwright_contracts::ErrorCode::InvalidRequest
+        );
+        assert!(copy_err.to_string().contains("hard links"), "{copy_err}");
+        assert_eq!(
+            append_err.code(),
+            winwright_contracts::ErrorCode::InvalidRequest
+        );
+        assert!(
+            append_err.to_string().contains("hard links"),
+            "{append_err}"
+        );
+        assert_eq!(content, "keep");
     }
 }

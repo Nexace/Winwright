@@ -44,7 +44,7 @@ use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PostMessageW};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow, PostMessageW};
 use winwright_contracts::geometry::PhysicalRect;
 use winwright_contracts::input::{Key, parse_chord};
 use winwright_contracts::overlay::{
@@ -183,14 +183,23 @@ impl UiThread {
         }))
     }
 
-    /// Posts one wake-up unless one is already queued. Call with the sender lock held so the
-    /// host window is known to be alive.
+    /// Posts one wake-up unless one is already queued or the host window is shutting down.
+    /// Call with the sender lock held.
     fn wake(&self) {
+        let alive = lock(&self.signals.host_alive);
+        if !*alive {
+            return;
+        }
         if self.signals.wake_pending.swap(true, Ordering::AcqRel) {
             return;
         }
         let host = HWND(self.host as *mut _);
-        // SAFETY: PostMessageW is thread-safe; `host` stays alive while the sender exists.
+        // SAFETY: `alive` is held across PostMessageW and cleared before DestroyWindow(host).
+        if !unsafe { IsWindow(Some(host)) }.as_bool() {
+            self.signals.wake_pending.store(false, Ordering::Release);
+            return;
+        }
+        // SAFETY: `alive` is held across PostMessageW and cleared before DestroyWindow(host).
         if let Err(err) = unsafe { PostMessageW(Some(host), WM_APP_WAKE, WPARAM(0), LPARAM(0)) } {
             self.signals.wake_pending.store(false, Ordering::Release);
             tracing::warn!(%err, "cannot wake the native UI thread");
@@ -469,6 +478,20 @@ impl HotkeyHost {
                 id,
                 reply,
             })
+    }
+
+    /// Enables or disables the opt-in rapid mouse-jerk emergency-stop gesture on the existing
+    /// low-level mouse hook.
+    pub fn set_mouse_jerk_stop(
+        &self,
+        callback: Option<Box<dyn Fn() + Send + Sync>>,
+    ) -> WinwrightResult<()> {
+        let cb: Option<pointer::KillCallback> = callback.map(Arc::from);
+        self.ui
+            .request("mouse jerk kill switch", |reply| Command::SetKillSwitch {
+                callback: cb,
+                reply,
+            })?
     }
 
     /// Destroys every overlay and hotkey and stops the shared thread (also done on drop).

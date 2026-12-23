@@ -28,7 +28,10 @@ use winwright_contracts::system::{ExecRequest, ExecResult};
 use winwright_contracts::{WinwrightError, WinwrightResult};
 
 use crate::handle::OwnedHandle;
-use crate::launch::{extension_of, on_network, remote_executable, search_executable};
+use crate::launch::{
+    extension_of, on_network, remote_executable, requests_elevation, search_executable,
+    strip_verbatim,
+};
 use crate::{io_platform, reject_nul};
 
 pub(crate) const MAX_TIMEOUT_MS: u64 = 600_000;
@@ -71,7 +74,27 @@ pub(crate) fn resolve_program(request: &ExecRequest) -> WinwrightResult<PathBuf>
     if on_network(&path) {
         return Err(remote_executable(&path));
     }
-    Ok(path)
+    let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+    if on_network(&canonical) {
+        return Err(remote_executable(&canonical));
+    }
+    let canonical = strip_verbatim(canonical);
+    let canon_text = canonical.to_string_lossy();
+    let canon_name = program_label(&canon_text);
+    if matches!(extension_of(&canon_name).as_deref(), Some("bat" | "cmd")) {
+        return Err(WinwrightError::invalid(
+            "batch files are interpreted by cmd.exe; pass cmd.exe as the program explicitly",
+        ));
+    }
+    if requests_elevation(&request.program, &request.args)
+        || requests_elevation(&canon_text, &request.args)
+    {
+        return Err(WinwrightError::ActionBlocked {
+            reason: "Winwright never requests elevation (runas); start elevated tools yourself"
+                .to_owned(),
+        });
+    }
+    Ok(canonical)
 }
 
 pub(crate) async fn exec(

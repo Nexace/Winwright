@@ -50,10 +50,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_ICONQUESTION, MSG, PostMessageW, PostQuitMessage, SM_CXICON, SM_CXSMICON, SW_SHOWNORMAL,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetTimer, SetWindowPos,
     SetWindowTextW, ShowWindow, TranslateMessage, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST, WM_MOUSEFIRST, WM_MOUSELAST, WM_NOTIFY, WM_PAINT,
-    WM_SETFONT, WM_SETICON, WM_SYSKEYDOWN, WM_TIMER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_APPWINDOW, WS_EX_TOPMOST, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM,
+    WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST,
+    WM_KEYUP, WM_LBUTTONUP, WM_NOTIFY, WM_PAINT, WM_SETFONT, WM_SETICON, WM_SYSCOMMAND,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_APPWINDOW,
+    WS_EX_TOPMOST, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 use winwright_contracts::WinwrightResult;
@@ -410,6 +411,17 @@ fn arming(active_since: Option<Instant>, foreground: bool, now: Instant) -> Armi
 /// by a person with real hardware.
 fn allow_counts(armed: bool, code: u32, from_allow: bool, keys: Keys, origin: Origin) -> bool {
     armed && code == BN_CLICKED && from_allow && origin == Origin::Hardware && keys.may_allow()
+}
+
+/// Only input messages directed straight at an Allow button that can actually emit `BN_CLICKED`
+/// establish hardware origin, so a title-bar drag or modal loop cannot carry `Origin::Hardware`.
+fn may_set_origin(msg: u32, target: HWND, allow: HWND, allow_while: Option<HWND>) -> bool {
+    let is_allow = target == allow || allow_while == Some(target);
+    let is_activate = matches!(
+        msg,
+        WM_LBUTTONUP | WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP
+    );
+    is_allow && is_activate
 }
 
 thread_local! {
@@ -964,21 +976,23 @@ fn run_dialog(
                 break;
             }
             let keyboard = (WM_KEYFIRST..=WM_KEYLAST).contains(&msg.message);
-            let input = keyboard || (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&msg.message);
             if keyboard {
                 let press = msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN;
                 KEYS.with(|k| k.set(k.get().begin(press, Instant::now())));
             }
-            if input {
-                ORIGIN.set(Origin::of_current_message());
-            }
+            let track_origin =
+                with_dialog(|d| may_set_origin(msg.message, msg.hwnd, d.allow, d.allow_while))
+                    == Some(true);
+            ORIGIN.set(if track_origin {
+                Origin::of_current_message()
+            } else {
+                Origin::None
+            });
             if !IsDialogMessageW(hwnd, &msg).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            if input {
-                ORIGIN.set(Origin::None);
-            }
+            ORIGIN.set(Origin::None);
             if keyboard {
                 KEYS.with(|k| k.set(k.get().end()));
             }
@@ -1116,12 +1130,18 @@ unsafe extern "system" fn dialog_proc(
                 }
                 None
             }
+            WM_ENTERSIZEMOVE | WM_ENTERMENULOOP | WM_CAPTURECHANGED | WM_SYSCOMMAND => {
+                // Clear any hardware origin before Windows enters a nested modal loop.
+                ORIGIN.set(Origin::None);
+                None
+            }
             WM_COMMAND => {
                 let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
                 match (wparam.0 & 0xFFFF) as i32 {
                     ID_DENY => finish(hwnd, Approval::Denied),
                     id @ (ID_ALLOW | ID_ALLOW_WHILE)
                         if with_dialog(|d| {
+                            let origin = ORIGIN.replace(Origin::None);
                             let button = if id == ID_ALLOW {
                                 Some(d.allow)
                             } else {
@@ -1133,8 +1153,7 @@ unsafe extern "system" fn dialog_proc(
                             // hardware origin; a real click is never inside another thread's send.
                             // SAFETY: no arguments; reads this thread's message state.
                             let sent = unsafe { InSendMessageEx(None) } != 0;
-                            !sent
-                                && allow_counts(d.armed, code, from_allow, KEYS.get(), ORIGIN.get())
+                            !sent && allow_counts(d.armed, code, from_allow, KEYS.get(), origin)
                         }) == Some(true) =>
                     {
                         finish(
@@ -1535,5 +1554,19 @@ mod tests {
             !allow_counts(true, BN_CLICKED, true, idle, Origin::Injected),
             "SendInput"
         );
+    }
+
+    #[test]
+    fn only_allow_button_activation_messages_set_origin() {
+        let dialog = HWND(std::ptr::without_provenance_mut(1));
+        let allow = HWND(std::ptr::without_provenance_mut(2));
+        let while_btn = HWND(std::ptr::without_provenance_mut(3));
+        let allow_while = Some(while_btn);
+        assert!(may_set_origin(WM_LBUTTONUP, allow, allow, allow_while));
+        assert!(may_set_origin(WM_KEYUP, allow, allow, allow_while));
+        assert!(may_set_origin(WM_KEYDOWN, while_btn, allow, allow_while));
+        assert!(!may_set_origin(WM_LBUTTONUP, dialog, allow, allow_while));
+        assert!(!may_set_origin(WM_SYSCOMMAND, dialog, allow, allow_while));
+        assert!(!may_set_origin(WM_SYSCOMMAND, allow, allow, allow_while));
     }
 }

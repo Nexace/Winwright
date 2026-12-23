@@ -1,5 +1,6 @@
-//! Cached-property reads. One cache request fetches everything a snapshot needs in the same
-//! cross-process round trip as the element itself.
+//! Cached-property reads. Snapshots use a slim cache request containing only the properties and
+//! patterns needed for tree compression, redaction, and locators; `inspect`/`refresh` request the
+//! full set.
 
 use windows::Win32::UI::Accessibility::*;
 use winwright_contracts::backend::UiProps;
@@ -8,13 +9,13 @@ use winwright_contracts::geometry::PhysicalRect;
 
 use crate::com::{OwnedVariant, platform, take_i32_safearray};
 
-const BASE_PROPERTIES: &[UIA_PROPERTY_ID] = &[
+/// Minimal property set needed for snapshots, redaction, and locators.
+const SNAPSHOT_PROPERTIES: &[UIA_PROPERTY_ID] = &[
     UIA_ControlTypePropertyId,
     UIA_NamePropertyId,
     UIA_AutomationIdPropertyId,
     UIA_ClassNamePropertyId,
     UIA_FrameworkIdPropertyId,
-    UIA_HelpTextPropertyId,
     UIA_ProcessIdPropertyId,
     UIA_NativeWindowHandlePropertyId,
     UIA_RuntimeIdPropertyId,
@@ -22,7 +23,6 @@ const BASE_PROPERTIES: &[UIA_PROPERTY_ID] = &[
     UIA_IsEnabledPropertyId,
     UIA_IsOffscreenPropertyId,
     UIA_HasKeyboardFocusPropertyId,
-    UIA_IsKeyboardFocusablePropertyId,
     UIA_IsPasswordPropertyId,
     UIA_LabeledByPropertyId,
     UIA_IsDialogPropertyId,
@@ -30,11 +30,18 @@ const BASE_PROPERTIES: &[UIA_PROPERTY_ID] = &[
     UIA_ToggleToggleStatePropertyId,
     UIA_ExpandCollapseExpandCollapseStatePropertyId,
     UIA_SelectionItemIsSelectedPropertyId,
+];
+
+/// Extra properties fetched only for full `inspect` / `refresh` / `execute` reads.
+const EXTRA_INSPECT_PROPERTIES: &[UIA_PROPERTY_ID] = &[
+    UIA_HelpTextPropertyId,
+    UIA_IsKeyboardFocusablePropertyId,
     UIA_ScrollHorizontalScrollPercentPropertyId,
     UIA_ScrollVerticalScrollPercentPropertyId,
 ];
 
-const PATTERN_AVAILABILITY: &[(UIA_PROPERTY_ID, UiPattern)] = &[
+/// Pattern availability flags needed for snapshot rendering, redaction, and action dispatch.
+const SNAPSHOT_PATTERNS: &[(UIA_PROPERTY_ID, UiPattern)] = &[
     (UIA_IsInvokePatternAvailablePropertyId, UiPattern::Invoke),
     (
         UIA_IsSelectionPatternAvailablePropertyId,
@@ -62,19 +69,28 @@ const PATTERN_AVAILABILITY: &[(UIA_PROPERTY_ID, UiPattern)] = &[
     (UIA_IsTextPatternAvailablePropertyId, UiPattern::Text),
     (UIA_IsWindowPatternAvailablePropertyId, UiPattern::Window),
     (
-        UIA_IsTransformPatternAvailablePropertyId,
-        UiPattern::Transform,
-    ),
-    (UIA_IsGridPatternAvailablePropertyId, UiPattern::Grid),
-    (
         UIA_IsGridItemPatternAvailablePropertyId,
         UiPattern::GridItem,
     ),
-    (UIA_IsTablePatternAvailablePropertyId, UiPattern::Table),
     (
         UIA_IsTableItemPatternAvailablePropertyId,
         UiPattern::TableItem,
     ),
+    // TextEdit is actionable: snapshots must see it to keep text-edit-only controls.
+    (
+        UIA_IsTextEditPatternAvailablePropertyId,
+        UiPattern::TextEdit,
+    ),
+];
+
+/// Additional pattern flags fetched only for full `inspect` / `refresh` reads.
+const EXTRA_INSPECT_PATTERNS: &[(UIA_PROPERTY_ID, UiPattern)] = &[
+    (
+        UIA_IsTransformPatternAvailablePropertyId,
+        UiPattern::Transform,
+    ),
+    (UIA_IsGridPatternAvailablePropertyId, UiPattern::Grid),
+    (UIA_IsTablePatternAvailablePropertyId, UiPattern::Table),
     (
         UIA_IsLegacyIAccessiblePatternAvailablePropertyId,
         UiPattern::LegacyIAccessible,
@@ -92,28 +108,31 @@ const PATTERN_AVAILABILITY: &[(UIA_PROPERTY_ID, UiPattern)] = &[
         UIA_IsDropTargetPatternAvailablePropertyId,
         UiPattern::DropTarget,
     ),
-    (
-        UIA_IsTextEditPatternAvailablePropertyId,
-        UiPattern::TextEdit,
-    ),
 ];
 
 /// Longest value string kept from a provider; snapshots truncate further for display.
 const MAX_VALUE_CHARS: usize = 1_024;
 
+/// Builds a UIA cache request: slim for tree walks/snapshots (`full = false`), full for element
+/// inspection and pattern execution (`full = true`).
 pub fn cache_request(
     automation: &IUIAutomation,
     scope: TreeScope,
+    full: bool,
 ) -> Result<IUIAutomationCacheRequest, winwright_contracts::WinwrightError> {
     // SAFETY: plain COM calls on live interfaces owned by the worker thread.
     unsafe {
         let request = automation
             .CreateCacheRequest()
             .map_err(|e| platform("CreateCacheRequest", &e))?;
-        for &id in BASE_PROPERTIES
-            .iter()
-            .chain(PATTERN_AVAILABILITY.iter().map(|(id, _)| id))
-        {
+        let extra_props = if full { EXTRA_INSPECT_PROPERTIES } else { &[] };
+        let extra_patterns = if full { EXTRA_INSPECT_PATTERNS } else { &[] };
+        for &id in SNAPSHOT_PROPERTIES.iter().chain(extra_props.iter()).chain(
+            SNAPSHOT_PATTERNS
+                .iter()
+                .chain(extra_patterns.iter())
+                .map(|(id, _)| id),
+        ) {
             request
                 .AddProperty(id)
                 .map_err(|e| platform("CacheRequest.AddProperty", &e))?;
@@ -136,9 +155,25 @@ fn cached_bool(el: &IUIAutomationElement, id: UIA_PROPERTY_ID) -> bool {
     cached(el, id).and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
-/// Reads every cached property. Individual failures degrade to defaults: a provider that
-/// omits one property should not hide the element.
-pub fn read_props(el: &IUIAutomationElement) -> UiProps {
+/// True for roles where `LabeledBy` should be fetched even during a slim snapshot walk
+/// (password/value detection and `--label` locators).
+fn wants_labeled_by(role: ControlRole, has_value: bool) -> bool {
+    has_value
+        || matches!(
+            role,
+            ControlRole::Edit
+                | ControlRole::ComboBox
+                | ControlRole::Spinner
+                | ControlRole::Slider
+                | ControlRole::CheckBox
+                | ControlRole::RadioButton
+                | ControlRole::Custom
+        )
+}
+
+/// Reads cached properties matching the `full` flag used when building the cache request.
+/// Individual failures degrade to defaults: a provider omitting one property never hides the node.
+pub fn read_props(el: &IUIAutomationElement, full: bool) -> UiProps {
     // SAFETY: cached getters read client-side data of a live element owned by this thread;
     // `GetRuntimeId` returns a SAFEARRAY that `take_i32_safearray` consumes exactly once.
     let mut props = unsafe {
@@ -157,7 +192,11 @@ pub fn read_props(el: &IUIAutomationElement) -> UiProps {
             automation_id: text(el.CachedAutomationId()),
             class_name: text(el.CachedClassName()),
             framework_id: text(el.CachedFrameworkId()),
-            help_text: text(el.CachedHelpText()),
+            help_text: if full {
+                text(el.CachedHelpText())
+            } else {
+                String::new()
+            },
             process_id: el.CachedProcessId().map(|p| p as u32).unwrap_or(0),
             native_window_handle: el
                 .CachedNativeWindowHandle()
@@ -175,27 +214,37 @@ pub fn read_props(el: &IUIAutomationElement) -> UiProps {
                 .CachedHasKeyboardFocus()
                 .map(|b| b.as_bool())
                 .unwrap_or(false),
-            keyboard_focusable: el
-                .CachedIsKeyboardFocusable()
-                .map(|b| b.as_bool())
-                .unwrap_or(false),
+            keyboard_focusable: if full {
+                el.CachedIsKeyboardFocusable()
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false)
+            } else {
+                false
+            },
             is_password: el.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(false),
-            // Only labelled elements pay for the extra cross-process name read.
-            labeled_by: el
-                .CachedLabeledBy()
-                .ok()
-                .and_then(|label| label.CurrentName().ok())
-                .map(|b| b.to_string())
-                .filter(|s| !s.trim().is_empty()),
             ..UiProps::default()
         }
     };
 
-    props.patterns = PATTERN_AVAILABILITY
+    let extra_patterns = if full { EXTRA_INSPECT_PATTERNS } else { &[] };
+    props.patterns = SNAPSHOT_PATTERNS
         .iter()
+        .chain(extra_patterns.iter())
         .filter(|(id, _)| cached_bool(el, *id))
         .map(|(_, p)| *p)
         .collect();
+
+    if full || wants_labeled_by(props.role, props.has_pattern(UiPattern::Value)) {
+        // Only labelled inputs (or full inspects) pay for the cross-process label name read.
+        // SAFETY: reads cached element pointer and queries its current name on this thread.
+        props.labeled_by = unsafe {
+            el.CachedLabeledBy()
+                .ok()
+                .and_then(|label| label.CurrentName().ok())
+                .map(|b| b.to_string())
+                .filter(|s| !s.trim().is_empty())
+        };
+    }
 
     if props.has_pattern(UiPattern::Value) {
         props.value_read_only = cached(el, UIA_ValueIsReadOnlyPropertyId).and_then(|v| v.as_bool());
@@ -221,7 +270,7 @@ pub fn read_props(el: &IUIAutomationElement) -> UiProps {
                 _ => None,
             });
     }
-    if props.has_pattern(UiPattern::Scroll) {
+    if full && props.has_pattern(UiPattern::Scroll) {
         let percent = |id| cached(el, id).and_then(|v| v.as_f64()).unwrap_or(-1.0);
         props.scroll_percent = Some((
             percent(UIA_ScrollHorizontalScrollPercentPropertyId),
@@ -248,20 +297,64 @@ fn wants_value(role: ControlRole) -> bool {
     )
 }
 
-/// Fetches `ValuePattern.Value` live — never for sensitive fields, which are not read at all.
+/// True for console buffer elements whose text lives in `TextPattern` rather than `ValuePattern`.
+fn is_console_buffer(props: &UiProps) -> bool {
+    let class = props.class_name.as_str();
+    class.eq_ignore_ascii_case("TermControl")
+        || class.eq_ignore_ascii_case("ConsoleWindowClass")
+        || class.eq_ignore_ascii_case("CASCADIA_HOSTING_WINDOW_CLASS")
+        || (props.role == ControlRole::Document
+            && (props.automation_id.eq_ignore_ascii_case("Text Area")
+                || props.name.eq_ignore_ascii_case("Text Area")))
+}
+
+/// Tail summary of a console buffer read through `TextPattern` (non-empty lines near the end).
+fn console_text_summary(raw: &str, max_chars: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let count = trimmed.chars().count();
+    let summary = if count <= max_chars {
+        trimmed.to_owned()
+    } else {
+        trimmed
+            .chars()
+            .skip(count - max_chars)
+            .collect::<String>()
+            .trim_start()
+            .to_owned()
+    };
+    (!summary.is_empty()).then_some(summary)
+}
+
+/// Fetches `ValuePattern.Value` live (or a tail summary via `TextPattern` for console buffers)
+/// — never for sensitive fields, which are not read at all.
 pub fn read_value(el: &IUIAutomationElement, props: &mut UiProps) {
-    if !props.has_pattern(UiPattern::Value)
-        || !wants_value(props.role)
-        || winwright_security::is_sensitive(props)
-    {
+    if winwright_security::is_sensitive(props) {
         return;
     }
-    // SAFETY: live property read on an element owned by this thread.
-    let value = unsafe { el.GetCurrentPropertyValue(UIA_ValueValuePropertyId) }
-        .ok()
-        .map(OwnedVariant::new)
-        .and_then(|v| v.as_string());
-    props.value = value.map(|v| v.chars().take(MAX_VALUE_CHARS).collect());
+    if props.has_pattern(UiPattern::Value) && wants_value(props.role) {
+        // SAFETY: live property read on an element owned by this thread.
+        let value = unsafe { el.GetCurrentPropertyValue(UIA_ValueValuePropertyId) }
+            .ok()
+            .map(OwnedVariant::new)
+            .and_then(|v| v.as_string());
+        props.value = value.map(|v| v.chars().take(MAX_VALUE_CHARS).collect());
+    }
+    if props.value.is_none() && props.has_pattern(UiPattern::Text) && is_console_buffer(props) {
+        // SAFETY: live TextPattern read on an element owned by this thread.
+        let text = unsafe {
+            el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                .ok()
+                .and_then(|t| t.DocumentRange().ok())
+                .and_then(|r| r.GetText((MAX_VALUE_CHARS * 4) as i32).ok())
+                .map(|b| b.to_string())
+        };
+        if let Some(raw) = text {
+            props.value = console_text_summary(&raw, MAX_VALUE_CHARS);
+        }
+    }
 }
 
 /// Roles that never need their children walked for a snapshot.
@@ -274,4 +367,102 @@ pub fn skip_children(role: ControlRole) -> bool {
             | ControlRole::Image
             | ControlRole::ProgressBar
     )
+}
+
+/// Safe early prune during tree walks before fetching a child's own subtree cache.
+/// Never hides elements when `include_offscreen` (`includeHidden`) is requested, never drops
+/// expanded popups, and preserves canvas-like custom controls.
+pub fn prune_early(props: &UiProps, include_offscreen: bool, in_expanded_popup: bool) -> bool {
+    if include_offscreen || in_expanded_popup || props.is_canvas_like() {
+        return false;
+    }
+    if props.offscreen {
+        return true;
+    }
+    // Office/Ribbon transient keytip overlays (`NetUIHWND` with empty/zero-width text).
+    if props.class_name.eq_ignore_ascii_case("NetUIHWND")
+        && props
+            .bounds
+            .is_some_and(|b| b.width() <= 40 && b.height() <= 40)
+        && props.name.trim().is_empty()
+    {
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn console_buffer_detection_matches_terminal_and_conhost() {
+        let mut p = UiProps {
+            class_name: "TermControl".into(),
+            ..Default::default()
+        };
+        assert!(is_console_buffer(&p));
+        p.class_name = "ConsoleWindowClass".into();
+        assert!(is_console_buffer(&p));
+        p.class_name = "Edit".into();
+        p.role = ControlRole::Document;
+        p.automation_id = "Text Area".into();
+        assert!(is_console_buffer(&p));
+        p.automation_id = "NotepadEditor".into();
+        assert!(!is_console_buffer(&p));
+    }
+
+    #[test]
+    fn console_text_summary_keeps_recent_tail() {
+        assert_eq!(console_text_summary("   \r\n  ", 20), None);
+        assert_eq!(
+            console_text_summary("PS C:\\> dir\n", 20).as_deref(),
+            Some("PS C:\\> dir")
+        );
+        assert_eq!(
+            console_text_summary("1234567890abcdefghij", 10).as_deref(),
+            Some("abcdefghij")
+        );
+    }
+
+    #[test]
+    fn prune_early_respects_include_offscreen_popups_and_canvases() {
+        let offscreen = UiProps {
+            role: ControlRole::Button,
+            offscreen: true,
+            ..Default::default()
+        };
+        assert!(prune_early(&offscreen, false, false));
+        assert!(!prune_early(&offscreen, true, false));
+        assert!(!prune_early(&offscreen, false, true));
+
+        let canvas = UiProps {
+            role: ControlRole::Custom,
+            name: "Canvas".into(),
+            offscreen: false,
+            bounds: Some(PhysicalRect::new(0, 0, 800, 600)),
+            ..Default::default()
+        };
+        assert!(canvas.is_canvas_like());
+        assert!(!prune_early(&canvas, false, false));
+
+        let keytip = UiProps {
+            role: ControlRole::Pane,
+            class_name: "NetUIHWND".into(),
+            bounds: Some(PhysicalRect::new(0, 0, 20, 20)),
+            ..Default::default()
+        };
+        assert!(prune_early(&keytip, false, false));
+        assert!(!prune_early(&keytip, true, false));
+    }
+
+    #[test]
+    fn slim_snapshot_cache_is_smaller_than_full_inspect_cache() {
+        assert!(EXTRA_INSPECT_PROPERTIES.len() >= 3);
+        assert!(EXTRA_INSPECT_PATTERNS.len() >= 5);
+        assert!(!wants_labeled_by(ControlRole::Text, false));
+        assert!(!wants_labeled_by(ControlRole::Button, false));
+        assert!(wants_labeled_by(ControlRole::Edit, false));
+        assert!(wants_labeled_by(ControlRole::Pane, true));
+    }
 }

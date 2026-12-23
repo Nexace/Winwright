@@ -95,6 +95,9 @@ pub struct SecurityConfig {
     /// The Allow dialog may offer "Allow 10 min": ordinary actions and sends in that one app
     /// then go through without asking for ten minutes.
     pub allow_for_a_while: bool,
+    /// Opt-in hardware kill switch: rapid horizontal mouse-jerk reversals (4 swings >= 250 px
+    /// within 1.2 s) trigger the emergency stop alongside Ctrl+Alt+Escape.
+    pub mouse_jerk_stop: bool,
 }
 
 impl Default for SecurityConfig {
@@ -110,6 +113,7 @@ impl Default for SecurityConfig {
             // app has already told the model the call failed.
             confirmation_timeout_seconds: 45,
             allow_for_a_while: true,
+            mouse_jerk_stop: false,
         }
     }
 }

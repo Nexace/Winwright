@@ -19,6 +19,7 @@ mod wic;
 mod window;
 mod worker;
 
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use tokio::sync::{mpsc, oneshot};
@@ -39,25 +40,49 @@ fn unavailable() -> WinwrightError {
     }
 }
 
+fn spawn_worker() -> WinwrightResult<mpsc::Sender<Command>> {
+    let (tx, rx) = mpsc::channel(QUEUE_DEPTH);
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("winwright-capture".into())
+        .spawn(move || worker::run(rx, ready_tx))
+        .map_err(|e| WinwrightError::BackendUnavailable {
+            backend: "Windows.Graphics.Capture".into(),
+            reason: format!("cannot spawn worker thread: {e}"),
+        })?;
+    ready_rx.recv().map_err(|_| unavailable())??;
+    Ok(tx)
+}
+
 pub struct WgcCapture {
-    tx: mpsc::Sender<Command>,
+    tx: Mutex<Option<mpsc::Sender<Command>>>,
 }
 
 impl WgcCapture {
     /// Spawns the worker thread and waits until COM, D3D11, and WIC are ready. Fails with
     /// `BACKEND_UNAVAILABLE` when Windows.Graphics.Capture is not supported.
     pub fn start() -> WinwrightResult<Self> {
-        let (tx, rx) = mpsc::channel(QUEUE_DEPTH);
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        std::thread::Builder::new()
-            .name("winwright-capture".into())
-            .spawn(move || worker::run(rx, ready_tx))
-            .map_err(|e| WinwrightError::BackendUnavailable {
-                backend: "Windows.Graphics.Capture".into(),
-                reason: format!("cannot spawn worker thread: {e}"),
-            })?;
-        ready_rx.recv().map_err(|_| unavailable())??;
-        Ok(Self { tx })
+        Ok(Self {
+            tx: Mutex::new(Some(spawn_worker()?)),
+        })
+    }
+
+    /// Defers spawning the worker thread and D3D11/WIC setup until first use, so an idle
+    /// server holds no D3D device or capture thread.
+    pub fn lazy() -> Self {
+        Self {
+            tx: Mutex::new(None),
+        }
+    }
+
+    fn sender(&self) -> WinwrightResult<mpsc::Sender<Command>> {
+        let mut slot = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(tx) = slot.as_ref() {
+            return Ok(tx.clone());
+        }
+        let tx = spawn_worker()?;
+        *slot = Some(tx.clone());
+        Ok(tx)
     }
 
     async fn call<T>(
@@ -66,6 +91,7 @@ impl WgcCapture {
         operation: &'static str,
         make: impl FnOnce(Deadline, oneshot::Sender<WinwrightResult<T>>) -> Command,
     ) -> WinwrightResult<T> {
+        let tx = self.sender()?;
         ctx.check(operation)?;
         let started = Instant::now();
         let timeout = || WinwrightError::Timeout {
@@ -85,7 +111,7 @@ impl WgcCapture {
             reply,
         );
         tokio::select! {
-            sent = self.tx.send(command) => sent.map_err(|_| unavailable())?,
+            sent = tx.send(command) => sent.map_err(|_| unavailable())?,
             () = ctx.cancel.cancelled() => return Err(WinwrightError::Cancelled),
             () = &mut deadline_sleep => return Err(timeout()),
         }
@@ -98,8 +124,10 @@ impl WgcCapture {
 }
 
 impl CaptureService for WgcCapture {
-    /// Runs on the calling thread: plain Win32, no COM.
+    /// Runs on the calling thread: plain Win32, no COM. Ensures a lazy worker has started
+    /// first so unsupported systems fail consistently.
     fn monitors(&self) -> WinwrightResult<Vec<MonitorInfo>> {
+        self.sender()?;
         Ok(monitors::enumerate()?.into_iter().map(|m| m.info).collect())
     }
 

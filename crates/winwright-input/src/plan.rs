@@ -457,6 +457,34 @@ mod tests {
         assert_eq!(err.code().as_str(), "INPUT_FAILED");
     }
 
+    #[test]
+    fn mixed_dpi_three_monitor_virtual_desktop_maps_boundaries_and_interior() {
+        // Left 4K @ 150% (-3840,-540..0,1620), primary 1080p @ 100% (0,0..1920,1080),
+        // right 1440p @ 200% (1920,0..4480,1440).
+        let virt = PhysicalRect::new(-3840, -540, 4480, 1620);
+        for p in [
+            pt(-3840, -540),
+            pt(-1920, 540),
+            pt(-1, -1),
+            pt(0, 0),
+            pt(1919, 1079),
+            pt(1920, 0),
+            pt(4479, 1439),
+        ] {
+            let (nx, ny) = normalize(p, virt);
+            assert_eq!(
+                floor_back(nx, i64::from(virt.width())) + i64::from(virt.left),
+                i64::from(p.x),
+                "x mismatch for {p:?}"
+            );
+            assert_eq!(
+                floor_back(ny, i64::from(virt.height())) + i64::from(virt.top),
+                i64::from(p.y),
+                "y mismatch for {p:?}"
+            );
+        }
+    }
+
     // ---- clicks, scroll, drag -----------------------------------------------------------
 
     #[test]
@@ -613,6 +641,31 @@ mod tests {
                 uni(u16::from(b'i'), false),
             ]]
         );
+    }
+
+    #[test]
+    fn quotes_and_symbols_are_preserved_as_unicode_events() {
+        let sample = r#"say "hello" 'world' !@#$%^&*()-_=+[]{}|;:,<.>/?`~"#;
+        let batches = plan_text(sample, &UsLayout).unwrap();
+        let flat: Vec<RawInput> = batches.into_iter().flatten().collect();
+        let down_units: Vec<u16> = flat
+            .iter()
+            .filter_map(|e| match e {
+                RawInput::Unicode { unit, down: true } => Some(*unit),
+                _ => None,
+            })
+            .collect();
+        let up_units: Vec<u16> = flat
+            .iter()
+            .filter_map(|e| match e {
+                RawInput::Unicode { unit, down: false } => Some(*unit),
+                _ => None,
+            })
+            .collect();
+        let expected: Vec<u16> = sample.encode_utf16().collect();
+        assert_eq!(down_units, expected);
+        assert_eq!(up_units, expected);
+        assert!(down_units.contains(&u16::from(b'"')));
     }
 
     #[test]

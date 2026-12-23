@@ -150,20 +150,113 @@ pub(crate) fn normalize(path: &Path) -> WinwrightResult<PathBuf> {
     Ok(out)
 }
 
+fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+                || v6
+                    .to_ipv4()
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+        }
+    }
+}
+
+/// Parses shorthand IPv4 forms (`127.1`, `127.0.1`, `0`, `0x7f000001`, `0177.0.0.1`,
+/// `2130706433`) following `inet_aton` rules.
+fn parse_ipv4_lenient(s: &str) -> Option<std::net::Ipv4Addr> {
+    let parse_part = |part: &str| -> Option<u32> {
+        if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            u32::from_str_radix(hex, 16).ok()
+        } else if part.len() > 1 && part.starts_with('0') {
+            u32::from_str_radix(part, 8).ok()
+        } else {
+            part.parse::<u32>().ok()
+        }
+    };
+    let parts: Vec<u32> = s.split('.').map(parse_part).collect::<Option<_>>()?;
+    let addr = match parts.as_slice() {
+        [a] => *a,
+        [a, b] if *a <= 0xFF && *b <= 0xFF_FFFF => (a << 24) | b,
+        [a, b, c] if *a <= 0xFF && *b <= 0xFF && *c <= 0xFFFF => (a << 24) | (b << 16) | c,
+        [a, b, c, d] if *a <= 0xFF && *b <= 0xFF && *c <= 0xFF && *d <= 0xFF => {
+            (a << 24) | (b << 16) | (c << 8) | d
+        }
+        _ => return None,
+    };
+    Some(std::net::Ipv4Addr::from(addr))
+}
+
+/// Converts Windows `*.ipv6-literal.net` hostnames to an IPv6 address (zone id stripped).
+fn parse_ipv6_literal(host: &str) -> Option<std::net::Ipv6Addr> {
+    let lower = host.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".ipv6-literal.net")?;
+    let stem = stem.split('s').next().unwrap_or(stem);
+    stem.replace('-', ":").parse::<std::net::Ipv6Addr>().ok()
+}
+
+fn computer_name(
+    format: windows::Win32::System::SystemInformation::COMPUTER_NAME_FORMAT,
+) -> Option<String> {
+    use windows::Win32::System::SystemInformation::GetComputerNameExW;
+    use windows::core::PWSTR;
+
+    let mut buf = [0u16; 256];
+    let mut len = buf.len() as u32;
+    // SAFETY: `buf` is writable for `len` UTF-16 units; `len` receives the length without NUL.
+    unsafe { GetComputerNameExW(format, Some(PWSTR(buf.as_mut_ptr())), &mut len) }.ok()?;
+    let len = (len as usize).min(buf.len());
+    (len > 0).then(|| String::from_utf16_lossy(&buf[..len]))
+}
+
+fn is_self_host(srv: &str) -> bool {
+    use windows::Win32::System::SystemInformation::{
+        ComputerNameDnsFullyQualified, ComputerNameDnsHostname,
+    };
+
+    if let Some(me) = std::env::var_os("COMPUTERNAME") {
+        let me = me.to_string_lossy();
+        if srv.eq_ignore_ascii_case(&me) {
+            return true;
+        }
+        if let Some(domain) = std::env::var_os("USERDNSDOMAIN") {
+            let domain = domain.to_string_lossy();
+            let domain = domain.trim_end_matches('.');
+            if !domain.is_empty() && srv.eq_ignore_ascii_case(&format!("{me}.{domain}")) {
+                return true;
+            }
+        }
+    }
+    for format in [ComputerNameDnsHostname, ComputerNameDnsFullyQualified] {
+        if let Some(name) = computer_name(format)
+            && srv.eq_ignore_ascii_case(name.trim_end_matches('.'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_local_unc(server: &OsStr, share: &OsStr) -> bool {
     let srv = server.to_string_lossy();
     let srv = srv.trim_end_matches('.');
-    let srv_ip = srv
+    let bare = srv
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(srv)
+        .unwrap_or(srv);
+    let ip = bare
         .parse::<std::net::IpAddr>()
-        .ok();
+        .ok()
+        .or_else(|| parse_ipv4_lenient(bare).map(std::net::IpAddr::V4))
+        .or_else(|| parse_ipv6_literal(bare).map(std::net::IpAddr::V6));
     let is_loopback = srv.eq_ignore_ascii_case("localhost")
         || srv.eq_ignore_ascii_case("localhost.localdomain")
-        || srv_ip.is_some_and(|ip| ip.is_loopback() || ip.is_unspecified())
-        || std::env::var_os("COMPUTERNAME")
-            .is_some_and(|me| srv.eq_ignore_ascii_case(&me.to_string_lossy()));
+        || ip.is_some_and(is_loopback_ip)
+        || is_self_host(srv);
     let is_admin_share = {
         let s = share.to_string_lossy();
         matches!(s.as_bytes(), [d, b'$'] if d.is_ascii_alphabetic())
@@ -629,11 +722,27 @@ mod tests {
         for path in [
             r"\\localhost\c$\Windows\System32\drivers\etc\hosts",
             r"\\127.0.0.1\c$\Windows\System32\drivers\etc\hosts",
+            r"\\127.1\share\x",
+            r"\\127.0.1\share\x",
+            r"\\0x7f000001\share\x",
+            r"\\0177.0.0.1\share\x",
+            r"\\2130706433\share\x",
             r"\\[::1]\c$\Windows\System32\drivers\etc\hosts",
+            r"\\[::ffff:127.0.0.1]\share\x",
+            r"\\[::ffff:7f00:1]\share\x",
+            r"\\0--1.ipv6-literal.net\share\x",
+            r"\\--1.ipv6-literal.net\share\x",
+            r"\\--ffff-7f00-1.ipv6-literal.net\share\x",
+            r"\\0--0.ipv6-literal.net\share\x",
             r"\\server\ADMIN$\System32",
             r"\\server\IPC$\pipe",
         ] {
             invalid(path);
         }
+        assert!(!is_local_unc(OsStr::new("fileserver"), OsStr::new("team")));
+        assert!(!is_local_unc(
+            OsStr::new("[::ffff:192.0.2.1]"),
+            OsStr::new("team")
+        ));
     }
 }

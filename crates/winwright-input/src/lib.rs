@@ -34,6 +34,7 @@
 //! # Logging
 //! `tracing` events carry operation names and counts only, never typed text or keys (spec §54).
 
+mod clipboard;
 mod keys;
 mod plan;
 mod sys;
@@ -53,10 +54,14 @@ use crate::plan::{Held, RawInput};
 
 /// Pause between positioning the pointer and pressing, so the target sees the hover first.
 const SETTLE: Duration = Duration::from_millis(15);
+/// Hold time for a single right-click so shell list views open the context menu reliably.
+const RIGHT_CLICK_HOLD: Duration = Duration::from_millis(30);
 /// How long a chord stays down, so apps that poll key state still observe it.
 const CHORD_HOLD: Duration = Duration::from_millis(20);
 /// Pause between `type_text` batches, letting the target drain its input queue.
 const TEXT_BATCH_GAP: Duration = Duration::from_millis(5);
+/// Wait after Ctrl+V so the target app reads the clipboard before we restore it.
+const PASTE_SETTLE: Duration = Duration::from_millis(60);
 /// Input from the person this recently holds injected input back ...
 const HANDS_OFF_MS: u32 = 1_500;
 /// ... for at most this long, then the action is refused.
@@ -150,6 +155,14 @@ impl InputBackend for SendInputBackend {
 
     fn type_text<'a>(&'a self, text: &'a str, ctx: &'a OperationContext) -> BackendFuture<'a, ()> {
         Box::pin(self.engine.type_text(text, ctx))
+    }
+
+    fn paste_text<'a>(
+        &'a self,
+        text: &'a str,
+        ctx: &'a OperationContext,
+    ) -> BackendFuture<'a, bool> {
+        Box::pin(self.engine.paste_text(text, ctx))
     }
 
     fn press_keys<'a>(
@@ -353,6 +366,16 @@ impl<P: Platform> Engine<P> {
         tracing::debug!(?button, count, "click");
         seq.send(&[target])?;
         seq.pause(SETTLE).await?;
+        if button == MouseButton::Right && count == 1 {
+            // Explorer selects a row on a zero-duration right down+up pair without opening the
+            // context menu; keep down and up separated across a short hold.
+            seq.send(&[RawInput::Button { button, down: true }])?;
+            seq.pause(RIGHT_CLICK_HOLD).await?;
+            return seq.send(&[RawInput::Button {
+                button,
+                down: false,
+            }]);
+        }
         seq.send(&presses)
     }
 
@@ -426,6 +449,26 @@ impl<P: Platform> Engine<P> {
             seq.send(batch)?;
         }
         Ok(())
+    }
+
+    async fn paste_text(&self, text: &str, ctx: &OperationContext) -> WinwrightResult<bool> {
+        let chord = plan::plan_chord(&[Key::Ctrl, Key::Char('v')], &self.platform)?;
+        let mut seq = self.begin("paste_text", ctx).await?;
+        let guard = match clipboard::save_and_set(text) {
+            Ok(g) => g,
+            Err(reason) => {
+                tracing::debug!(reason, "clipboard unavailable; falling back to typing");
+                return Ok(false);
+            }
+        };
+        tracing::debug!(chars = text.chars().count(), "paste_text");
+        seq.send(&chord.press)?;
+        // Not cancellable: once pressed, the release must follow.
+        tokio::time::sleep(CHORD_HOLD).await;
+        seq.send(&chord.release)?;
+        tokio::time::sleep(PASTE_SETTLE).await;
+        guard.restore_now();
+        Ok(true)
     }
 
     async fn press_keys(&self, keys: &[Key], ctx: &OperationContext) -> WinwrightResult<()> {
@@ -701,6 +744,31 @@ mod tests {
             [
                 vec![plan::plan_move(pt(-5, 7), virt).unwrap()],
                 vec![LEFT_DOWN, LEFT_UP, LEFT_DOWN, LEFT_UP],
+            ]
+        );
+        assert!(held(&engine).is_empty());
+    }
+
+    #[tokio::test]
+    async fn single_right_click_separates_move_down_and_up() {
+        let engine = engine();
+        engine
+            .click(pt(10, 20), MouseButton::Right, 1, &long_ctx())
+            .await
+            .unwrap();
+        let virt = engine.platform.virt;
+        assert_eq!(
+            batches(&engine),
+            [
+                vec![plan::plan_move(pt(10, 20), virt).unwrap()],
+                vec![RawInput::Button {
+                    button: MouseButton::Right,
+                    down: true,
+                }],
+                vec![RawInput::Button {
+                    button: MouseButton::Right,
+                    down: false,
+                }],
             ]
         );
         assert!(held(&engine).is_empty());

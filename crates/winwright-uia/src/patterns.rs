@@ -4,7 +4,7 @@ use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Accessibility::*;
 use windows::core::{BSTR, Interface};
 use winwright_contracts::backend::{ScrollAmount, UiPatternAction, UiProps};
-use winwright_contracts::geometry::PhysicalPoint;
+use winwright_contracts::geometry::{PhysicalPoint, PhysicalRect};
 use winwright_contracts::{WinwrightError, WinwrightResult};
 
 use crate::com::OwnedVariant;
@@ -207,5 +207,50 @@ fn read_text(
             .map_err(|e| action_error("Name", target, &e))?
             .to_string();
         Ok((clamp_chars(name, max), "Name"))
+    }
+}
+
+/// Click point for Explorer/details-view rows: prefers the Name cell center instead of the
+/// full-row center (which often lands on "Date modified" / blank space).
+pub(crate) fn row_click_point(
+    row_bounds: Option<PhysicalRect>,
+    name_cell_bounds: Option<PhysicalRect>,
+    has_details_cells: bool,
+) -> Option<PhysicalPoint> {
+    if let Some(cell) = name_cell_bounds.filter(|r| !r.is_empty()) {
+        let target = row_bounds
+            .and_then(|row| row.intersection(&cell))
+            .unwrap_or(cell);
+        return Some(target.center());
+    }
+    if has_details_cells && let Some(row) = row_bounds.filter(|r| r.width() >= 250 && !r.is_empty())
+    {
+        let inset = (row.height().saturating_mul(2)).min(row.width() / 4).max(1);
+        return Some(PhysicalPoint {
+            x: row.left.saturating_add(inset),
+            y: row.center().y,
+        });
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explorer_row_targets_name_cell_or_left_region() {
+        let row = PhysicalRect::new(100, 200, 1100, 228);
+        let name_cell = PhysicalRect::new(128, 200, 360, 228);
+        assert_eq!(
+            row_click_point(Some(row), Some(name_cell), true),
+            Some(PhysicalPoint { x: 244, y: 214 })
+        );
+        // Without an explicit Name cell on a details row, aim left instead of row center (600).
+        let left = row_click_point(Some(row), None, true).unwrap();
+        assert_eq!(left.x, 156);
+        assert_eq!(left.y, 214);
+        // Regular single-column rows keep the provider's clickable point.
+        assert_eq!(row_click_point(Some(row), None, false), None);
     }
 }

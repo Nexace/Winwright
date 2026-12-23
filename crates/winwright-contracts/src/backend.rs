@@ -105,6 +105,25 @@ impl UiProps {
         self.patterns.contains(&pattern)
     }
 
+    /// True for drawable canvas surfaces (e.g. Paint's `Canvas` / `MSPaintView` pane) that carry
+    /// no UIA children or actionable patterns: snapshots keep them, and tree walks never prune
+    /// them early.
+    pub fn is_canvas_like(&self) -> bool {
+        const MIN_CANVAS_SIDE: i32 = 100;
+        if !matches!(self.role, ControlRole::Pane | ControlRole::Custom) {
+            return false;
+        }
+        let Some(b) = self.bounds else {
+            return false;
+        };
+        if b.width() < MIN_CANVAS_SIDE || b.height() < MIN_CANVAS_SIDE {
+            return false;
+        }
+        let name = self.name.to_ascii_lowercase();
+        let class = self.class_name.to_ascii_lowercase();
+        name.contains("canvas") || class.contains("canvas") || class.contains("mspaintview")
+    }
+
     /// `Button "Save"` style label for messages and paths.
     pub fn label(&self) -> String {
         if self.name.is_empty() {
@@ -304,6 +323,11 @@ pub trait WindowBackend: Send + Sync {
     fn cursor_position(&self) -> WinwrightResult<PhysicalPoint>;
     fn process_name(&self, pid: u32) -> String;
 
+    /// Virtual desktop bounds in physical pixels (may have negative origin on multi-monitor).
+    fn virtual_screen(&self) -> Option<PhysicalRect> {
+        None
+    }
+
     /// When the person last used the keyboard or mouse (a tick count in milliseconds; never
     /// which key). `None` when unknown.
     fn last_input_ms(&self) -> Option<u64> {
@@ -347,6 +371,13 @@ pub trait UiAutomationBackend: Send + Sync {
     /// attach only while at least one subscription exists. Waits use the counter only to wake
     /// early and always re-check real state. `None` when the backend has no event source.
     fn events(&self) -> Option<EventSubscription> {
+        None
+    }
+
+    /// Current event counter when a complete event subscription is active.
+    /// Returns `None` if unsubscribed or any handler failed to register, so callers never skip a
+    /// walk based on an incomplete event stream.
+    fn event_generation(&self) -> Option<u64> {
         None
     }
 

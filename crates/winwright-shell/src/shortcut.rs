@@ -103,6 +103,41 @@ fn text(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
+/// Built-in Windows Start menu names whose `.lnk` files are empty-target shell namespace
+/// shortcuts or installer-managed aliases.
+pub(crate) fn builtin_target(name: &str) -> Option<&'static str> {
+    let normalized = name.trim().to_ascii_lowercase();
+    let target = match normalized.as_str() {
+        "file explorer" | "windows explorer" | "explorer" => "explorer.exe",
+        "calculator" | "calc" => "calc.exe",
+        "notepad" => "notepad.exe",
+        "paint" | "mspaint" => "mspaint.exe",
+        "settings" => "ms-settings:",
+        "command prompt" | "cmd" => "cmd.exe",
+        "task manager" => "taskmgr.exe",
+        "control panel" => "control.exe",
+        "registry editor" | "regedit" => "regedit.exe",
+        "snipping tool" => "snippingtool.exe",
+        "wordpad" => "wordpad.exe",
+        "windows powershell" | "powershell" => "powershell.exe",
+        "windows terminal" | "terminal" => "wt.exe",
+        "resource monitor" => "resmon.exe",
+        "character map" => "charmap.exe",
+        "magnifier" => "magnify.exe",
+        "on-screen keyboard" => "osk.exe",
+        "remote desktop connection" => "mstsc.exe",
+        "disk cleanup" => "cleanmgr.exe",
+        "system information" => "msinfo32.exe",
+        _ => return None,
+    };
+    Some(target)
+}
+
+fn resolve_empty_target(link: &Path) -> Option<PathBuf> {
+    let stem = link.file_stem()?.to_string_lossy();
+    builtin_target(&stem).map(PathBuf::from)
+}
+
 /// Reads a shortcut through the shell's own parser, on a thread of its own (COM apartment).
 pub(crate) fn read(link: &Path) -> WinwrightResult<Shortcut> {
     let path = wide(link.as_os_str());
@@ -140,14 +175,18 @@ pub(crate) fn read(link: &Path) -> WinwrightResult<Shortcut> {
         WinwrightError::invalid(format!("cannot read the shortcut {label}: {}", e.message()))
     })?;
     let (target, args, dir) = read;
-    if target.is_empty() {
-        return Err(WinwrightError::invalid(format!(
-            "the shortcut {label} names no program (an installer-managed shortcut); launch the \
-             program by its file name instead"
-        )));
-    }
+    let target = if target.is_empty() {
+        resolve_empty_target(link).ok_or_else(|| {
+            WinwrightError::invalid(format!(
+                "the shortcut {label} names no program (an installer-managed shortcut); launch the \
+                 program by its file name instead"
+            ))
+        })?
+    } else {
+        PathBuf::from(target)
+    };
     Ok(Shortcut {
-        target: PathBuf::from(target),
+        target,
         args: split_args(&args),
         dir: safe_working_dir(&dir),
     })
@@ -178,5 +217,28 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(safe_working_dir(r"\\winwright-no-such-host\share"), None);
         assert!(started.elapsed() < std::time::Duration::from_millis(500));
+    }
+
+    #[test]
+    fn builtin_start_menu_names_resolve_cleanly() {
+        assert_eq!(builtin_target("File Explorer"), Some("explorer.exe"));
+        assert_eq!(builtin_target("  calculator "), Some("calc.exe"));
+        assert_eq!(builtin_target("Notepad"), Some("notepad.exe"));
+        assert_eq!(builtin_target("Paint"), Some("mspaint.exe"));
+        assert_eq!(builtin_target("Settings"), Some("ms-settings:"));
+        assert_eq!(builtin_target("Command Prompt"), Some("cmd.exe"));
+        assert_eq!(builtin_target("Task Manager"), Some("taskmgr.exe"));
+        assert_eq!(builtin_target("Control Panel"), Some("control.exe"));
+        assert_eq!(builtin_target("Unknown Custom App"), None);
+        assert_eq!(
+            resolve_empty_target(Path::new(
+                r"C:\Users\me\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\File Explorer.lnk"
+            )),
+            Some(PathBuf::from("explorer.exe"))
+        );
+        assert_eq!(
+            resolve_empty_target(Path::new(r"C:\Start\MysteryApp.lnk")),
+            None
+        );
     }
 }

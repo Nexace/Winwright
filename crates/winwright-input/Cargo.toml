@@ -13,6 +13,8 @@ tokio.workspace = true
 tracing.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
     "Win32_System_StationsAndDesktops",
     "Win32_System_SystemInformation",
     "Win32_UI_Input_KeyboardAndMouse",

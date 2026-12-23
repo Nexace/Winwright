@@ -230,6 +230,17 @@ pub trait InputBackend: Send + Sync {
     /// Types Unicode text into the focused control (`KEYEVENTF_UNICODE`; `\n` -> Enter).
     fn type_text<'a>(&'a self, text: &'a str, ctx: &'a OperationContext) -> BackendFuture<'a, ()>;
 
+    /// Pastes `text` via the clipboard (preserving prior clipboard text), returning `Ok(true)`
+    /// if pasted or `Ok(false)` when clipboard use is unavailable so callers fall back to typing.
+    fn paste_text<'a>(
+        &'a self,
+        text: &'a str,
+        ctx: &'a OperationContext,
+    ) -> BackendFuture<'a, bool> {
+        let _ = (text, ctx);
+        Box::pin(async { Ok(false) })
+    }
+
     /// Presses `keys` in order and releases them in reverse (a chord such as Ctrl+Shift+S).
     fn press_keys<'a>(
         &'a self,

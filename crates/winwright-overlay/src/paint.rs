@@ -310,13 +310,14 @@ impl Canvas<'_> {
         let bright = lighten(rgb, 35);
         let (reach_f, edge_f) = (reach as f32, edge as f32);
         let band = reach.max(radius) + 1;
+        let skip_x = r.right.saturating_sub(band);
         for y in r.top..r.bottom {
-            let in_band_y = y < r.top + band || y >= r.bottom - band;
+            let in_band_y = y < r.top.saturating_add(band) || y >= r.bottom.saturating_sub(band);
             let mut x = r.left;
             while x < r.right {
-                if !in_band_y && x == r.left + band {
+                if !in_band_y && x == r.left.saturating_add(band) && skip_x > x {
                     // Skip the clear middle of this row.
-                    x = (r.right - band).max(x);
+                    x = skip_x;
                     continue;
                 }
                 // Distance inside the rounded rect (positive inside).
@@ -435,6 +436,22 @@ mod tests {
         assert_eq!(a(100, 60), 0, "the middle stays clear");
         assert_eq!(a(0, 0), 0, "rounded corners");
         assert!(a(199, 60) > 0 && a(0, 60) > 0, "every side glows");
+    }
+
+    #[test]
+    fn glow_inside_terminates_on_narrow_and_empty_rects() {
+        for (w, h) in [(34, 100), (50, 100), (66, 100), (67, 100), (1, 100), (0, 0)] {
+            let mut px = vec![0u32; (w * h) as usize];
+            let mut c = Canvas::new(w, h, &mut px);
+            c.glow_inside(PhysicalRect::new(0, 0, w, h), 32, 2, 8, 0x0008_91B2);
+            if w > 0 && h > 0 {
+                assert!(
+                    px.iter().any(|&p| alpha(p) > 0),
+                    "{w}x{h} should draw glow pixels"
+                );
+                assert_premultiplied(&px);
+            }
+        }
     }
 
     fn alpha(p: u32) -> u32 {

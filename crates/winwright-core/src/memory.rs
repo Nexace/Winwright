@@ -233,8 +233,9 @@ impl Engine {
                     _ => "",
                 };
                 // A report must not be able to close the block it sits in.
+                let name = escape_memory_tags(&r.name);
                 let body = escape_memory_tags(&r.body);
-                text.push_str(&format!("\n[{}]{note}\n{body}\n", r.name));
+                text.push_str(&format!("\n[{name}]{note}\n{body}\n"));
             }
             text.push_str("</memory>");
             if unsure && self.taint.tracked() {

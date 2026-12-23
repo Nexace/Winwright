@@ -34,7 +34,7 @@ use winwright_security::Policy;
 use crate::audit::{AuditEvent, AuditLog, now_ms};
 use crate::lease::{ActionLease, LeaseGuard};
 use crate::refs::NewRef;
-use crate::session::{Session, SessionRegistry};
+use crate::session::{CachedSnapshot, Session, SessionRegistry};
 use crate::snapshot::{Compressor, element_info, fingerprint_step};
 
 /// Snapshots older than this many generations may be pruned once past their TTL.
@@ -72,7 +72,6 @@ pub(crate) struct Limits {
 
 pub(crate) struct Captured {
     pub trees: Vec<(UiTree, Option<u64>)>,
-    pub active: Option<WindowInfo>,
     pub warnings: Vec<String>,
 }
 
@@ -219,6 +218,69 @@ impl<'a> Confirming<'a> {
 impl Drop for Confirming<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Explorer's desktop host windows share `explorer.exe` with File Explorer folders.
+fn is_desktop_shell_window(w: &WindowInfo) -> bool {
+    w.process_name.eq_ignore_ascii_case("explorer.exe")
+        && (w.class_name.eq_ignore_ascii_case("Progman")
+            || w.class_name.eq_ignore_ascii_case("WorkerW"))
+}
+
+/// Multi-page shell apps whose titles change as the user switches tabs or pages
+/// (e.g. `"Home - Control Panel"` -> `"System - Control Panel"`).
+fn multi_page_shell_suffix(title: &str) -> Option<&'static str> {
+    let norm = winwright_contracts::window::normalize_title(title);
+    let (_, suffix) = norm.rsplit_once(" - ")?;
+    match suffix {
+        "control panel" => Some("control panel"),
+        "microsoft edge" => Some("microsoft edge"),
+        "google chrome" => Some("google chrome"),
+        "mozilla firefox" => Some("mozilla firefox"),
+        "settings" => Some("settings"),
+        "file explorer" => Some("file explorer"),
+        _ => None,
+    }
+}
+
+/// Hash of snapshot options affecting emitted tree shape.
+fn snapshot_options_key(req: &SnapshotRequest) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    req.interactive_only.hash(&mut h);
+    req.include_text.hash(&mut h);
+    req.include_bounds.hash(&mut h);
+    req.include_patterns.hash(&mut h);
+    req.include_offscreen.hash(&mut h);
+    req.max_depth.hash(&mut h);
+    req.max_nodes.hash(&mut h);
+    req.max_list_items.hash(&mut h);
+    req.raw_debug.hash(&mut h);
+    req.structured.hash(&mut h);
+    h.finish()
+}
+
+fn scope_key_for(target: &SnapshotTarget, window_ids: &[Option<u64>]) -> String {
+    let mut windows: Vec<String> = window_ids
+        .iter()
+        .map(|w| w.map_or("?".to_owned(), |h| format!("{h:#x}")))
+        .collect();
+    windows.sort();
+    match target {
+        SnapshotTarget::Subtree { reference } => {
+            format!("sub:{reference}:{}", windows.join(","))
+        }
+        _ => format!("win:{}", windows.join(",")),
+    }
+}
+
+/// Formats a window for error messages (includes title and process).
+pub(crate) fn window_error_label(w: &WindowInfo) -> String {
+    if w.process_name.is_empty() {
+        format!("{:?}", w.title)
+    } else {
+        format!("{:?} ({})", w.title, w.process_name)
     }
 }
 
@@ -485,12 +547,22 @@ impl Engine {
     /// Refuses to touch Winwright's own windows (its confirmation dialogs above all), including
     /// those of other Winwright processes: a CLI call must not answer the MCP server's dialog.
     pub(crate) fn guard_self(&self, process_id: u32, what: &str) -> WinwrightResult<()> {
-        if process_id == std::process::id()
-            || self
-                .windows
-                .process_name(process_id)
-                .eq_ignore_ascii_case("winwright.exe")
-        {
+        static SELF_NAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        let blocked = if process_id == std::process::id() {
+            true
+        } else {
+            let name = self.windows.process_name(process_id);
+            let self_name = SELF_NAME.get_or_init(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            });
+            name.eq_ignore_ascii_case("winwright.exe")
+                || self_name
+                    .as_deref()
+                    .is_some_and(|s| name.eq_ignore_ascii_case(s))
+        };
+        if blocked {
             return Err(WinwrightError::ActionBlocked {
                 reason: format!("{what} belongs to Winwright itself and cannot be automated"),
             });
@@ -510,7 +582,7 @@ impl Engine {
         confirmation: bool,
         started: Instant,
     ) {
-        if !tool.starts_with("memory_") {
+        if !tool.starts_with("memory_") && result.is_ok() {
             let mut worked = self.worked.lock().unwrap_or_else(PoisonError::into_inner);
             if worked.len() < 500 {
                 worked.push(tool.to_owned());
@@ -564,6 +636,7 @@ impl Engine {
         if selector.is_empty() {
             return Err(WinwrightError::invalid("window selector is empty"));
         }
+        selector.validate().map_err(WinwrightError::invalid)?;
         if let Some(hwnd) = selector.hwnd {
             return self
                 .windows
@@ -573,18 +646,42 @@ impl Engine {
                     query: selector.describe(),
                 });
         }
-        let mut matches: Vec<WindowInfo> = self
-            .list_windows()?
-            .into_iter()
+        let all = self.list_windows()?;
+        let mut matches: Vec<WindowInfo> = all
+            .iter()
             .filter(|w| selector.matches(w))
+            .cloned()
             .collect();
+        // Tab/page navigation changes the prefix of Edge / Control Panel titles; retry with the
+        // known app suffix when nothing matched the old full title.
+        if matches.is_empty()
+            && let Some(suffix) = selector.title.as_deref().and_then(multi_page_shell_suffix)
+        {
+            let relaxed = WindowSelector {
+                title: Some(suffix.to_owned()),
+                process: selector.process.clone(),
+                hwnd: None,
+            };
+            matches = all.into_iter().filter(|w| relaxed.matches(w)).collect();
+        }
+        // Deprioritize Explorer's Progman/WorkerW desktop shell when File Explorer windows exist.
+        if matches.len() > 1 {
+            let non_shell: Vec<WindowInfo> = matches
+                .iter()
+                .filter(|w| !is_desktop_shell_window(w))
+                .cloned()
+                .collect();
+            if !non_shell.is_empty() {
+                matches = non_shell;
+            }
+        }
         match matches.len() {
             0 => Err(WinwrightError::WindowNotFound {
                 query: selector.describe(),
             }),
             1 => Ok(matches.remove(0)),
             _ => Err(WinwrightError::ElementAmbiguous {
-                locator: format!("window {}", selector.describe()),
+                locator: format!("window {} (use --hwnd to pick one)", selector.describe()),
                 matches: matches
                     .iter()
                     .map(|w| format!("hwnd={:#x} {:?} ({})", w.hwnd, w.title, w.process_name))
@@ -651,7 +748,7 @@ impl Engine {
         ctx: &OperationContext,
     ) -> WinwrightResult<(Vec<(UiTree, Option<u64>)>, Vec<String>)> {
         let tolerant = roots.len() > 1;
-        let mut trees = Vec::with_capacity(roots.len());
+        let mut trees: Vec<(UiTree, Option<u64>)> = Vec::with_capacity(roots.len());
         let mut warnings = Vec::new();
         let mut used = 0u32;
         let started = Instant::now();
@@ -670,6 +767,32 @@ impl Engine {
             };
             match self.uia.capture_tree(request, ctx).await {
                 Ok(tree) => {
+                    // Elevated windows (e.g. Task Manager, regedit) yield an empty UIA tree
+                    // when Winwright runs at lower integrity; surface UIPI_BLOCKED instead.
+                    let empty = tree.root.children.is_empty() && tree.node_count <= 1;
+                    if empty
+                        && let Some(hwnd) = root.window
+                        && let Some(w) = self.windows.window(hwnd).ok().flatten()
+                        && w.process_id != 0
+                        && self.windows.is_more_privileged(w.process_id)
+                    {
+                        self.release(vec![tree.root.key]).await;
+                        if tolerant {
+                            warnings.push(format!(
+                                "skipped elevated window {} (UIPI_BLOCKED)",
+                                window_error_label(&w)
+                            ));
+                            continue;
+                        }
+                        let mut keys = Vec::new();
+                        for (t, _) in &trees {
+                            crate::find::all_keys(&t.root, &mut keys);
+                        }
+                        self.release(keys).await;
+                        return Err(WinwrightError::UipiBlocked {
+                            target: window_error_label(&w),
+                        });
+                    }
                     used += tree.node_count;
                     trees.push((tree, root.window));
                 }
@@ -709,13 +832,9 @@ impl Engine {
         limits: Limits,
         ctx: &OperationContext,
     ) -> WinwrightResult<Captured> {
-        let (roots, active) = self.resolve_roots(session, target)?;
+        let (roots, _) = self.resolve_roots(session, target)?;
         let (trees, warnings) = self.capture_roots(roots, limits, ctx).await?;
-        Ok(Captured {
-            trees,
-            active,
-            warnings,
-        })
+        Ok(Captured { trees, warnings })
     }
 
     pub(crate) async fn release(&self, keys: Vec<winwright_contracts::backend::ElementKey>) {
@@ -736,37 +855,99 @@ impl Engine {
         self.observe("desktop_snapshot")?;
         let ctx = session.operation(self.timeout())?;
         let epoch = self.uia.worker_epoch();
+        let options_key = snapshot_options_key(&request);
+        let (roots, active) = self.resolve_roots(session, &request.target)?;
+        let root_windows: Vec<Option<u64>> = roots.iter().map(|r| r.window).collect();
+        let scope_key = scope_key_for(&request.target, &root_windows);
+        let mut window_titles: Vec<(u64, String)> = root_windows
+            .iter()
+            .filter_map(|&w| {
+                let hwnd = w?;
+                let title = self
+                    .windows
+                    .window(hwnd)
+                    .ok()
+                    .flatten()
+                    .map(|info| info.title)
+                    .unwrap_or_default();
+                Some((hwnd, title))
+            })
+            .collect();
+        window_titles.sort_by_key(|(hwnd, _)| *hwnd);
+
+        // Ensure UIA events are attached for event-driven diffing, then sample the counter
+        // BEFORE walking so any event firing mid-walk invalidates the next cached diff.
+        {
+            let mut state = session.state();
+            if state.snapshot_events.is_none() {
+                state.snapshot_events = self.uia.events();
+            }
+            let current_event_gen = self.uia.event_generation();
+            if request.diff
+                && !request.structured
+                && let Some(event_gen) = current_event_gen
+                && let Some(cached) = state.snapshots.get(&scope_key)
+                && cached.worker_epoch == epoch
+                && cached.options_key == options_key
+                && cached.window_titles == window_titles
+                && cached.event_gen == Some(event_gen)
+            {
+                let prev_gen = cached.generation;
+                let node_count = cached.node_count;
+                let truncated = cached.truncated;
+                let first_root_ref = cached.first_root_ref.clone();
+                state.generation += 1;
+                let generation = state.generation;
+                // Keep cached snapshot generation aligned so refs stay alive across skipped diffs.
+                if let Some(entry) = state.snapshots.get_mut(&scope_key) {
+                    entry.generation = generation;
+                }
+                let diff = format!(
+                    "DIFF {} -> {}\n(no changes)\n",
+                    format_generation(prev_gen),
+                    format_generation(generation)
+                );
+                return Ok(DesktopSnapshot {
+                    session: session.id.to_string(),
+                    generation: format_generation(generation),
+                    active_window: active.as_ref().map(|w| WindowSummary {
+                        reference: first_root_ref,
+                        hwnd: Some(w.hwnd),
+                        title: w.title.clone(),
+                        process: w.process_name.clone(),
+                    }),
+                    tree: String::new(),
+                    node_count,
+                    truncated,
+                    warnings: Vec::new(),
+                    nodes: None,
+                    diff: Some(diff),
+                });
+            }
+        }
+        let before_event_gen = self.uia.event_generation();
+
         let limits = Limits {
-            max_depth: request.max_depth,
+            // Give raw UIA walk depth headroom so flattened unnamed panes don't hide controls.
+            max_depth: if request.raw_debug {
+                request.max_depth
+            } else {
+                request
+                    .max_depth
+                    .saturating_add(16)
+                    .min(SnapshotRequest::MAX_DEPTH_LIMIT)
+            },
             max_nodes: request
                 .max_nodes
                 .saturating_mul(RAW_NODE_FACTOR)
                 .clamp(request.max_nodes, RAW_NODE_LIMIT.max(request.max_nodes)),
-            max_children: request.max_list_items.saturating_add(30).max(50),
+            // Allow web documents and large containers to capture more than 50 direct children.
+            max_children: request.max_list_items.saturating_mul(10).max(200),
             include_offscreen: request.include_offscreen,
         };
-        let Captured {
-            trees,
-            active,
-            mut warnings,
-        } = self
-            .capture_scope(session, &request.target, limits, &ctx)
-            .await?;
+        let (trees, mut warnings) = self.capture_roots(roots, limits, &ctx).await?;
 
         let now = Instant::now();
-        let scope_key = {
-            let mut windows: Vec<String> = trees
-                .iter()
-                .map(|(_, w)| w.map_or("?".to_owned(), |h| format!("{h:#x}")))
-                .collect();
-            windows.sort();
-            match &request.target {
-                SnapshotTarget::Subtree { reference } => {
-                    format!("sub:{reference}:{}", windows.join(","))
-                }
-                _ => format!("win:{}", windows.join(",")),
-            }
-        };
         let (snapshot, release) = {
             let mut state = session.state();
             state.generation += 1;
@@ -778,11 +959,11 @@ impl Engine {
             }
             let lines = crate::diff::lines(&compressor.text);
             let diff = if request.diff {
-                state.snapshots.get(&scope_key).map(|(previous, old)| {
+                state.snapshots.get(&scope_key).map(|prev| {
                     crate::diff::render(
-                        &format_generation(*previous),
+                        &format_generation(prev.generation),
                         &format_generation(generation),
-                        old,
+                        &prev.lines,
                         &lines,
                     )
                     .0
@@ -801,12 +982,26 @@ impl Engine {
                 && let Some(oldest) = state
                     .snapshots
                     .iter()
-                    .min_by_key(|(_, (g, _))| *g)
+                    .min_by_key(|(_, c)| c.generation)
                     .map(|(k, _)| k.clone())
             {
                 state.snapshots.remove(&oldest);
             }
-            state.snapshots.insert(scope_key, (generation, lines));
+            let first_root_ref = compressor.first_root_ref.clone().unwrap_or_default();
+            state.snapshots.insert(
+                scope_key,
+                CachedSnapshot {
+                    generation,
+                    lines,
+                    event_gen: before_event_gen,
+                    worker_epoch: epoch,
+                    node_count: compressor.emitted,
+                    truncated: compressor.truncated,
+                    options_key,
+                    window_titles,
+                    first_root_ref: first_root_ref.clone(),
+                },
+            );
             let plain: Vec<UiTree> = trees.into_iter().map(|(t, _)| t).collect();
             let mut release = compressor.unreferenced_keys(&plain);
             release.extend(state.refs.prune(
@@ -826,7 +1021,8 @@ impl Engine {
                 session: session.id.to_string(),
                 generation: format_generation(generation),
                 active_window: active.as_ref().map(|w| WindowSummary {
-                    reference: compressor.first_root_ref.clone().unwrap_or_default(),
+                    reference: first_root_ref,
+                    hwnd: Some(w.hwnd),
                     title: w.title.clone(),
                     process: w.process_name.clone(),
                 }),
@@ -847,6 +1043,18 @@ impl Engine {
         Ok(snapshot)
     }
 
+    pub(crate) fn validate_virtual_point(&self, p: PhysicalPoint) -> WinwrightResult<()> {
+        if let Some(screen) = self.windows.virtual_screen()
+            && !screen.contains(p)
+        {
+            return Err(WinwrightError::invalid(format!(
+                "coordinates ({},{}) are outside the virtual screen [{},{},{},{}]",
+                p.x, p.y, screen.left, screen.top, screen.right, screen.bottom
+            )));
+        }
+        Ok(())
+    }
+
     pub async fn inspect(
         &self,
         session: &Session,
@@ -860,7 +1068,10 @@ impl Engine {
                 (InspectTarget::Point(self.windows.cursor_position()?), None)
             }
             InspectRequest::Focused => (InspectTarget::Focused, None),
-            InspectRequest::Point(p) => (InspectTarget::Point(*p), None),
+            InspectRequest::Point(p) => {
+                self.validate_virtual_point(*p)?;
+                (InspectTarget::Point(*p), None)
+            }
             InspectRequest::Ref(r) => {
                 let state = session.state();
                 let entry = state.refs.get_live(r, epoch)?;
@@ -868,6 +1079,16 @@ impl Engine {
             }
         };
         let inspection = self.uia.inspect(target, &ctx).await?;
+        if inspection.props.process_id != 0
+            && self.windows.is_more_privileged(inspection.props.process_id)
+            && inspection.props.name.is_empty()
+            && inspection.props.patterns.is_empty()
+        {
+            self.release(vec![inspection.key]).await;
+            return Err(WinwrightError::UipiBlocked {
+                target: self.windows.process_name(inspection.props.process_id),
+            });
+        }
         let (reference, _) = self.remember(session, &inspection, known_window).await;
         let props = &inspection.props;
 

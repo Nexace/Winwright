@@ -178,16 +178,76 @@ fn file_risk(op: &FileOperation) -> (Capability, ActionRisk) {
     }
 }
 
+/// Whether `path` (or its canonical target / parent on local disks) holds secrets.
+/// Never canonicalizes UNC shares, which would trigger SMB/NTLM authentication.
+fn is_secret_resolved(path: &std::path::Path) -> bool {
+    if is_secret_path(path) {
+        return true;
+    }
+    if on_share(path) {
+        return false;
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return is_secret_path(&canon);
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && !parent.as_os_str().is_empty()
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        return is_secret_path(&canon_parent.join(name));
+    }
+    false
+}
+
+/// Whether an `app_launch` argument references a UNC network share (`\\host\share`,
+/// `//host/share`, `file://host/share`, `--flag=\\host\share`, or `/f:\\host\share`).
+fn arg_has_unc(arg: &str) -> bool {
+    for part in arg.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '=')) {
+        if part.is_empty() {
+            continue;
+        }
+        if let Some(rest) = part
+            .get(..5)
+            .filter(|p| p.eq_ignore_ascii_case("file:"))
+            .map(|_| &part[5..])
+        {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 3
+                && matches!(bytes[0], b'\\' | b'/')
+                && matches!(bytes[1], b'\\' | b'/')
+                && !matches!(bytes[2], b'\\' | b'/')
+            {
+                return true;
+            }
+            continue;
+        }
+        if on_share(std::path::Path::new(part)) {
+            return true;
+        }
+        if let Some((k, v)) = part.split_once(':')
+            && (v.starts_with(r"\\") || (v.starts_with("//") && k.starts_with(['-', '/'])))
+            && on_share(std::path::Path::new(v))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn file_risk_by_kind(op: &FileOperation) -> (Capability, ActionRisk) {
     match op {
         // A secret shown to the model cannot be taken back: always ask.
-        FileOperation::Read { path, .. } | FileOperation::Grep { root: path, .. }
-            if is_secret_path(path) =>
+        FileOperation::Read { path, .. }
+        | FileOperation::Grep { root: path, .. }
+        | FileOperation::List { path, .. }
+        | FileOperation::Metadata { path }
+        | FileOperation::Search { root: path, .. }
+            if is_secret_resolved(path) =>
         {
             (Capability::FileRead, ActionRisk::Destructive)
         }
         FileOperation::Write { path, .. } | FileOperation::Edit { path, .. }
-            if is_secret_path(path) =>
+            if is_secret_resolved(path) =>
         {
             (Capability::FileWrite, ActionRisk::Destructive)
         }
@@ -213,12 +273,12 @@ fn file_risk_by_kind(op: &FileOperation) -> (Capability, ActionRisk) {
         }
         // Into or out of a secret place (`.ssh\id_rsa`, `.aws\credentials`, `.env`): always ask.
         FileOperation::Copy { from, to, .. } | FileOperation::Move { from, to, .. }
-            if is_secret_path(from) || is_secret_path(to) =>
+            if is_secret_resolved(from) || is_secret_resolved(to) =>
         {
             (Capability::FileWrite, ActionRisk::Destructive)
         }
         FileOperation::Rename { path, new_name }
-            if is_secret_path(path) || is_secret_path(&path.with_file_name(new_name)) =>
+            if is_secret_resolved(path) || is_secret_resolved(&path.with_file_name(new_name)) =>
         {
             (Capability::FileWrite, ActionRisk::Destructive)
         }
@@ -763,21 +823,27 @@ impl Engine {
                 None => Ok(request.app.clone()),
             };
             let shown = resolved.as_deref().unwrap_or(&request.app);
-            // Launching an interpreter with arguments is shell execution and is gated like it.
-            let action = proposed(
-                "app_launch",
-                stricter(program_capability(&request.app), program_capability(shown)),
-                ActionRisk::Normal,
-                Some(request.app.clone()),
-            );
-            target.clone_from(&action.target);
-            // Arguments a shortcut adds are shown too: the person approves the whole command line.
+            // Arguments a shortcut adds are shown and checked too: the person approves the whole
+            // command line, and UNC paths in arguments can leak SMB/NTLM credentials.
             let args = match self.processes.as_deref() {
                 Some(p) => p
                     .launch_args(&request)
                     .unwrap_or_else(|_| request.args.clone()),
                 None => request.args.clone(),
             };
+            let risk = if request.args.iter().chain(&args).any(|a| arg_has_unc(a)) {
+                ActionRisk::Destructive
+            } else {
+                ActionRisk::Normal
+            };
+            // Launching an interpreter with arguments is shell execution and is gated like it.
+            let action = proposed(
+                "app_launch",
+                stricter(program_capability(&request.app), program_capability(shown)),
+                risk,
+                Some(request.app.clone()),
+            );
+            target.clone_from(&action.target);
             let summary = format!("Launch {shown}{}", with_args(&args));
             let program = LaunchedNames::new(shown, &request.app);
             resolved?;
@@ -1208,6 +1274,13 @@ impl Engine {
         tracing::warn!("emergency stop: all sessions cancelled");
     }
 
+    /// Ends every background process session started through this engine.
+    pub fn stop_all_sessions(&self) {
+        if let Some(processes) = self.processes.as_deref() {
+            processes.stop_all_sessions();
+        }
+    }
+
     /// Re-enables the engine after an emergency stop. User-initiated only; not exposed to models.
     pub fn rearm(&self) {
         self.sessions.rearm();
@@ -1360,6 +1433,27 @@ mod tests {
                 ActionRisk::Destructive,
             ),
             (
+                r#"{"op":"list","path":"C:\\Users\\a\\.ssh"}"#,
+                ActionRisk::Destructive,
+            ),
+            (
+                r#"{"op":"metadata","path":"C:\\Users\\a\\.aws\\credentials"}"#,
+                ActionRisk::Destructive,
+            ),
+            (
+                r#"{"op":"search","root":"C:\\Users\\a\\.ssh","pattern":"*"}"#,
+                ActionRisk::Destructive,
+            ),
+            (r#"{"op":"list","path":"C:\\code"}"#, ActionRisk::ReadOnly),
+            (
+                r#"{"op":"metadata","path":"C:\\code\\main.rs"}"#,
+                ActionRisk::ReadOnly,
+            ),
+            (
+                r#"{"op":"search","root":"C:\\code","pattern":"*.rs"}"#,
+                ActionRisk::ReadOnly,
+            ),
+            (
                 r#"{"op":"write","path":"C:\\code\\new.txt","content":"x"}"#,
                 ActionRisk::Normal,
             ),
@@ -1386,6 +1480,29 @@ mod tests {
         ];
         for (json, want) in cases {
             assert_eq!(file_risk(&op(json)).1, want, "{json}");
+        }
+    }
+
+    #[test]
+    fn launch_arguments_detect_unc_shares() {
+        for arg in [
+            r"\\server\share\file.txt",
+            "//server/share/file.txt",
+            r"\\?\UNC\server\share\file.txt",
+            r"--input=\\server\share\x",
+            r"/f:\\server\share\x",
+            "file://server/share/x",
+        ] {
+            assert!(super::arg_has_unc(arg), "{arg}");
+        }
+        for arg in [
+            "https://example.com/path",
+            "http://localhost:8080",
+            "file:///C:/Users/me/doc.html",
+            r"C:\Users\me\doc.txt",
+            r"\\?\C:\Users\me\doc.txt",
+        ] {
+            assert!(!super::arg_has_unc(arg), "{arg}");
         }
     }
 }

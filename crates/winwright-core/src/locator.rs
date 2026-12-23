@@ -4,12 +4,14 @@
 
 use regex::{Regex, RegexBuilder};
 use winwright_contracts::backend::UiNode;
-use winwright_contracts::element::ControlRole;
+use winwright_contracts::element::{ControlRole, UiPattern};
 use winwright_contracts::locator::{ElementLocator, MatchMode};
+use winwright_contracts::window::truncate_display;
 use winwright_contracts::{WinwrightError, WinwrightResult};
 use winwright_security::{is_sensitive, redacted_value};
 
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
+const MAX_DESC_CHARS: usize = 120;
 
 fn normalize(s: &str, case_sensitive: bool) -> String {
     let trimmed = s.trim();
@@ -120,11 +122,14 @@ fn describe(loc: &ElementLocator) -> String {
         ("label", &loc.label),
     ] {
         if let Some(v) = value {
-            parts.push(format!("{key}{mode}{v:?}"));
+            parts.push(format!(
+                "{key}{mode}{:?}",
+                truncate_display(v, MAX_DESC_CHARS)
+            ));
         }
     }
     if let Some(c) = &loc.class_name {
-        parts.push(format!("class={c:?}"));
+        parts.push(format!("class={:?}", truncate_display(c, MAX_DESC_CHARS)));
     }
     if let Some(f) = &loc.framework_id {
         parts.push(format!("framework={f}"));
@@ -389,6 +394,67 @@ pub enum Resolution {
     Ambiguous(Vec<usize>),
 }
 
+/// Returns true when `m` looks like a split-button dropdown chevron / secondary part rather
+/// than a primary commit button.
+fn is_dropdown_part(m: &Match) -> bool {
+    let p = &m.node.props;
+    let id = p.automation_id.to_ascii_lowercase();
+    (p.role == ControlRole::Button && p.has_pattern(UiPattern::ExpandCollapse))
+        || id.contains("dropdown")
+        || id.contains("chevron")
+        || id.contains("splitbuttondropdown")
+}
+
+/// Breaks ties among file-picker/dialog commit buttons (e.g. Win32 `Open` split button):
+/// prefers a primary non-dropdown `Button` (especially `IDOK` = `"1"` with `Invoke`) over
+/// `SplitButton` wrappers, dropdown chevrons, and `MenuItem`s with the same name.
+fn break_button_tie(matches: &[Match], top: &[usize]) -> Option<usize> {
+    let has_button = top
+        .iter()
+        .any(|&i| matches[i].node.props.role == ControlRole::Button);
+    if !has_button {
+        return None;
+    }
+    let only_button_like = top.iter().all(|&i| {
+        matches!(
+            matches[i].node.props.role,
+            ControlRole::Button
+                | ControlRole::SplitButton
+                | ControlRole::MenuItem
+                | ControlRole::Dialog
+                | ControlRole::Window
+        )
+    });
+    if !only_button_like {
+        return None;
+    }
+    // Primary commit Button: role Button, has Invoke, not a dropdown chevron.
+    let primary: Vec<usize> = top
+        .iter()
+        .copied()
+        .filter(|&i| {
+            let p = &matches[i].node.props;
+            p.role == ControlRole::Button
+                && p.has_pattern(UiPattern::Invoke)
+                && !is_dropdown_part(&matches[i])
+        })
+        .collect();
+    if primary.len() == 1 {
+        return Some(primary[0]);
+    }
+    let pool = if primary.is_empty() { top } else { &primary };
+    // Prefer standard Win32 default commit control ID (`IDOK` == "1").
+    let idok: Vec<usize> = pool
+        .iter()
+        .copied()
+        .filter(|&i| {
+            matches[i].node.props.role == ControlRole::Button
+                && matches[i].node.props.automation_id == "1"
+        })
+        .collect();
+    (idok.len() == 1).then(|| idok[0])
+}
+
 pub fn resolve_one(matches: &[Match], nth: Option<usize>) -> Resolution {
     if let Some(n) = nth {
         return if n < matches.len() {
@@ -405,6 +471,8 @@ pub fn resolve_one(matches: &[Match], nth: Option<usize>) -> Resolution {
         .collect();
     if top.len() == 1 {
         Resolution::One(top[0])
+    } else if let Some(picked) = break_button_tie(matches, &top) {
+        Resolution::One(picked)
     } else {
         Resolution::Ambiguous(top)
     }
@@ -726,5 +794,33 @@ mod tests {
             l.description,
             "Window name=\"Save As\" >> Button name=\"Save\""
         );
+    }
+
+    #[test]
+    fn open_split_button_prefers_primary_commit_button() {
+        let mut split = node(ControlRole::SplitButton, "Open", vec![]);
+        split.props.automation_id = "1".into();
+        split.props.patterns = vec![UiPattern::Invoke, UiPattern::ExpandCollapse];
+        let mut primary = node(ControlRole::Button, "Open", vec![]);
+        primary.props.automation_id = "1".into();
+        primary.props.patterns = vec![UiPattern::Invoke];
+        let mut dropdown = node(ControlRole::Button, "Open", vec![]);
+        dropdown.props.automation_id = "DropDown".into();
+        dropdown.props.patterns = vec![UiPattern::Invoke, UiPattern::ExpandCollapse];
+        let root = node(ControlRole::Dialog, "Open", vec![split, primary, dropdown]);
+        let l = loc(|l| l.name = Some("Open".into()));
+        let ms = find_matches(&l, &[&root]);
+        let Resolution::One(i) = resolve_one(&ms, None) else {
+            panic!("expected primary Open button to win tie-break")
+        };
+        assert_eq!(ms[i].node.props.role, ControlRole::Button);
+        assert_eq!(ms[i].node.props.automation_id, "1");
+    }
+
+    #[test]
+    fn locator_description_truncates_long_strings() {
+        let l = loc(|l| l.name = Some("x".repeat(250)));
+        assert!(l.description.contains('…'), "{}", l.description);
+        assert!(l.description.chars().count() < 150, "{}", l.description);
     }
 }

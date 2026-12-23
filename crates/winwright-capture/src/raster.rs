@@ -457,6 +457,25 @@ mod tests {
     }
 
     #[test]
+    fn mixed_dpi_three_monitor_region_uses_pure_translation() {
+        // 125% left, 100% primary, 200% right.
+        let monitors = [
+            rect(-2400, -180, 0, 1170),
+            rect(0, 0, 1920, 1080),
+            rect(1920, 0, 4480, 1440),
+        ];
+        let region = rect(-100, 100, 2100, 200);
+        let tiles = plan_region(&region, &monitors);
+        assert_eq!(tiles.len(), 3);
+        assert_eq!(tiles[0].crop, local(2300, 280, 100, 100));
+        assert_eq!((tiles[0].dst_x, tiles[0].dst_y), (0, 0));
+        assert_eq!(tiles[1].crop, local(0, 100, 1920, 100));
+        assert_eq!((tiles[1].dst_x, tiles[1].dst_y), (100, 0));
+        assert_eq!(tiles[2].crop, local(0, 100, 180, 100));
+        assert_eq!((tiles[2].dst_x, tiles[2].dst_y), (2020, 0));
+    }
+
+    #[test]
     fn jpeg_quality_is_clamped() {
         assert_eq!(jpeg_quality(0), 0.01);
         assert_eq!(jpeg_quality(85), 0.85);

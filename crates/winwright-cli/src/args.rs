@@ -27,6 +27,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
 
+    /// Session name used for persistent refs when connected to `winwright serve`.
+    #[arg(long, global = true, default_value = "cli")]
+    pub session: String,
+
     /// With no command, `winwright` says what it is and lists the commands.
     #[command(subcommand)]
     pub command: Option<Command>,
@@ -85,12 +89,22 @@ pub enum Command {
     Wait(WaitArgs),
     /// Save an on-demand screenshot of a window, element region, monitor, or the desktop.
     Screenshot(ScreenshotArgs),
+    /// Move the mouse pointer to physical screen coordinates (or window-relative with --window).
+    Hover(HoverArgs),
+    /// Drag the mouse between two points (physical screen or window-relative with --window).
+    Drag(DragArgs),
+    /// Low-level mouse input (move, click, drag, scroll), matching MCP desktop_mouse.
+    Mouse(MouseArgs),
+    /// Read text from a window, monitor, region, or the desktop using Windows OCR.
+    Ocr(OcrArgs),
     /// Highlight an element with a click-through overlay (tutorial/debug).
     Highlight(HighlightArgs),
     /// Launch an app, shell URI (ms-settings:), or folder.
     Launch(LaunchArgs),
     /// List running processes.
     Processes,
+    /// Run a persistent per-user daemon keeping a warm Engine alive for repeated CLI commands.
+    Serve(ServeArgs),
     /// Serve MCP over stdio (launched by an AI client; exits when the client disconnects).
     Mcp(McpArgs),
     /// Show (or clear) the local audit log of what Winwright did and read (actions, text reads,
@@ -115,6 +129,13 @@ pub struct SetupArgs {
     /// Take Winwright out of every app's config instead.
     #[arg(long)]
     pub remove: bool,
+}
+
+#[derive(Args)]
+pub struct ServeArgs {
+    /// Exit after this many idle minutes with no CLI requests (0 = never).
+    #[arg(long, default_value_t = 10)]
+    pub idle_minutes: u64,
 }
 
 #[derive(Args)]
@@ -294,7 +315,14 @@ impl TargetArgs {
 
     pub fn optional_target(&self) -> WinwrightResult<Option<ElementTarget>> {
         if self.reference.is_none() && self.locator.is_empty() {
-            Ok(None)
+            match self.scope.target() {
+                scope @ SnapshotTarget::Window(_) => Ok(Some(ElementTarget {
+                    reference: None,
+                    locator: None,
+                    scope,
+                })),
+                _ => Ok(None),
+            }
         } else {
             self.target().map(Some)
         }
@@ -595,6 +623,25 @@ mod tests {
     }
 
     #[test]
+    fn type_and_press_preserve_window_scope_without_element_locator() {
+        let cli = Cli::try_parse_from([
+            "winwright",
+            "type",
+            "--window",
+            "PowerShell",
+            "--value",
+            "echo hi",
+        ])
+        .unwrap();
+        let Some(Command::Type(t)) = cli.command else {
+            panic!()
+        };
+        let target = t.target.optional_target().unwrap().unwrap();
+        assert!(target.reference.is_none() && target.locator.is_none());
+        assert!(matches!(target.scope, SnapshotTarget::Window(_)));
+    }
+
+    #[test]
     fn window_move_accepts_negative_coordinates() {
         let cli = Cli::try_parse_from([
             "winwright",
@@ -685,6 +732,114 @@ mod tests {
             panic!()
         };
         assert!(s.request().is_err());
+    }
+
+    #[test]
+    fn ocr_parses_window_find_and_json_flags() {
+        let cli = Cli::try_parse_from([
+            "winwright",
+            "--json",
+            "ocr",
+            "--hwnd",
+            "0x1234",
+            "--find",
+            "Submit",
+        ])
+        .unwrap();
+        assert!(cli.json);
+        let Some(Command::Ocr(o)) = cli.command else {
+            panic!()
+        };
+        assert_eq!(o.find.as_deref(), Some("Submit"));
+        assert!(matches!(
+            o.target().unwrap(),
+            winwright_contracts::capture::ScreenshotTarget::Window(s) if s.hwnd == Some(0x1234)
+        ));
+    }
+
+    #[test]
+    fn hover_drag_and_mouse_support_negative_coords_and_scale() {
+        let cli = Cli::try_parse_from([
+            "winwright",
+            "--session",
+            "s1",
+            "hover",
+            "--x",
+            "-100",
+            "--y",
+            "50",
+            "--scale",
+            "0.5",
+        ])
+        .unwrap();
+        assert_eq!(cli.session, "s1");
+        let Some(Command::Hover(h)) = cli.command else {
+            panic!()
+        };
+        assert!(matches!(
+            h.action().unwrap(),
+            winwright_contracts::action::DesktopAction::MoveMouse { ref at } if at.x == -200 && at.y == 100
+        ));
+
+        let cli = Cli::try_parse_from([
+            "winwright",
+            "drag",
+            "--x",
+            "10",
+            "--y",
+            "20",
+            "--to-x",
+            "110",
+            "--to-y",
+            "120",
+            "--window",
+            "Paint",
+            "--button",
+            "right",
+        ])
+        .unwrap();
+        let Some(Command::Drag(d)) = cli.command else {
+            panic!()
+        };
+        assert!(matches!(
+            d.action().unwrap(),
+            winwright_contracts::action::DesktopAction::Drag {
+                button: winwright_contracts::input::MouseButton::Right,
+                ..
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "winwright",
+            "mouse",
+            "click",
+            "--x",
+            "5",
+            "--y",
+            "6",
+            "--double",
+        ])
+        .unwrap();
+        let Some(Command::Mouse(m)) = cli.command else {
+            panic!()
+        };
+        assert!(matches!(
+            m.action().unwrap(),
+            winwright_contracts::action::DesktopAction::ClickAt { click_count: 2, .. }
+        ));
+
+        let cli =
+            Cli::try_parse_from(["winwright", "mouse", "drag", "--x", "1", "--y", "2"]).unwrap();
+        let Some(Command::Mouse(m)) = cli.command else {
+            panic!()
+        };
+        assert!(m.action().is_err());
+
+        let cli = Cli::try_parse_from(["winwright", "serve", "--idle-minutes", "5"]).unwrap();
+        let Some(Command::Serve(s)) = cli.command else {
+            panic!()
+        };
+        assert_eq!(s.idle_minutes, 5);
     }
 }
 
@@ -820,6 +975,226 @@ impl ScreenshotArgs {
             quality: Some(self.quality),
             fit: false,
             marks: false,
+        })
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum MouseButtonArg {
+    Left,
+    Right,
+    Middle,
+}
+
+impl From<MouseButtonArg> for winwright_contracts::input::MouseButton {
+    fn from(b: MouseButtonArg) -> Self {
+        match b {
+            MouseButtonArg::Left => Self::Left,
+            MouseButtonArg::Right => Self::Right,
+            MouseButtonArg::Middle => Self::Middle,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum MouseOpArg {
+    Move,
+    Click,
+    Drag,
+    Scroll,
+}
+
+fn unscale_coord(v: i32, scale: Option<f64>) -> WinwrightResult<i32> {
+    let s = match scale {
+        None => 1.0,
+        Some(s) if s.is_finite() && s > 0.0 && s <= 1.0 => s,
+        Some(s) => {
+            return Err(WinwrightError::invalid(format!(
+                "scale {s} must be in (0, 1]"
+            )));
+        }
+    };
+    let scaled = (f64::from(v) / s).round();
+    if !scaled.is_finite() || scaled < f64::from(i32::MIN) || scaled > f64::from(i32::MAX) {
+        return Err(WinwrightError::invalid(format!(
+            "coordinate {v} with scale {s} is out of range"
+        )));
+    }
+    Ok(scaled as i32)
+}
+
+fn screen_point(
+    x: i32,
+    y: i32,
+    window: &Option<String>,
+    scale: Option<f64>,
+) -> WinwrightResult<winwright_contracts::action::ScreenPoint> {
+    Ok(winwright_contracts::action::ScreenPoint {
+        x: unscale_coord(x, scale)?,
+        y: unscale_coord(y, scale)?,
+        window: window.as_ref().map(|title| WindowSelector {
+            title: Some(title.clone()),
+            ..Default::default()
+        }),
+    })
+}
+
+#[derive(Args)]
+pub struct HoverArgs {
+    #[arg(long, allow_hyphen_values = true)]
+    pub x: i32,
+    #[arg(long, allow_hyphen_values = true)]
+    pub y: i32,
+    /// Title (substring) of the window x/y are relative to.
+    #[arg(long)]
+    pub window: Option<String>,
+    /// Scale reported by a scaled-down screenshot (in (0, 1]).
+    #[arg(long)]
+    pub scale: Option<f64>,
+}
+
+impl HoverArgs {
+    pub fn action(&self) -> WinwrightResult<winwright_contracts::action::DesktopAction> {
+        Ok(winwright_contracts::action::DesktopAction::MoveMouse {
+            at: screen_point(self.x, self.y, &self.window, self.scale)?,
+        })
+    }
+}
+
+#[derive(Args)]
+pub struct DragArgs {
+    #[arg(long, allow_hyphen_values = true)]
+    pub x: i32,
+    #[arg(long, allow_hyphen_values = true)]
+    pub y: i32,
+    #[arg(long, allow_hyphen_values = true)]
+    pub to_x: i32,
+    #[arg(long, allow_hyphen_values = true)]
+    pub to_y: i32,
+    /// Title (substring) of the window coordinates are relative to.
+    #[arg(long)]
+    pub window: Option<String>,
+    /// Scale reported by a scaled-down screenshot (in (0, 1]).
+    #[arg(long)]
+    pub scale: Option<f64>,
+    #[arg(long, value_enum, default_value = "left")]
+    pub button: MouseButtonArg,
+}
+
+impl DragArgs {
+    pub fn action(&self) -> WinwrightResult<winwright_contracts::action::DesktopAction> {
+        Ok(winwright_contracts::action::DesktopAction::Drag {
+            from: screen_point(self.x, self.y, &self.window, self.scale)?,
+            to: screen_point(self.to_x, self.to_y, &self.window, self.scale)?,
+            button: self.button.into(),
+        })
+    }
+}
+
+#[derive(Args)]
+pub struct MouseArgs {
+    #[arg(value_enum)]
+    pub action: MouseOpArg,
+    #[arg(long, allow_hyphen_values = true)]
+    pub x: i32,
+    #[arg(long, allow_hyphen_values = true)]
+    pub y: i32,
+    /// Drag end X (required for `drag`).
+    #[arg(long, allow_hyphen_values = true)]
+    pub to_x: Option<i32>,
+    /// Drag end Y (required for `drag`).
+    #[arg(long, allow_hyphen_values = true)]
+    pub to_y: Option<i32>,
+    /// Title (substring) of the window coordinates are relative to.
+    #[arg(long)]
+    pub window: Option<String>,
+    /// Scale reported by a scaled-down screenshot (in (0, 1]).
+    #[arg(long)]
+    pub scale: Option<f64>,
+    #[arg(long, value_enum, default_value = "left")]
+    pub button: MouseButtonArg,
+    #[arg(long)]
+    pub double: bool,
+    #[arg(long, value_enum, default_value = "down")]
+    pub direction: Direction,
+    #[arg(long, default_value_t = 3)]
+    pub amount: u32,
+}
+
+impl MouseArgs {
+    pub fn action(&self) -> WinwrightResult<winwright_contracts::action::DesktopAction> {
+        use winwright_contracts::action::DesktopAction;
+        let at = screen_point(self.x, self.y, &self.window, self.scale)?;
+        Ok(match self.action {
+            MouseOpArg::Move => DesktopAction::MoveMouse { at },
+            MouseOpArg::Click => DesktopAction::ClickAt {
+                at,
+                button: self.button.into(),
+                click_count: if self.double { 2 } else { 1 },
+            },
+            MouseOpArg::Drag => match (self.to_x, self.to_y) {
+                (Some(to_x), Some(to_y)) => DesktopAction::Drag {
+                    from: at,
+                    to: screen_point(to_x, to_y, &self.window, self.scale)?,
+                    button: self.button.into(),
+                },
+                _ => {
+                    return Err(WinwrightError::invalid(
+                        "mouse drag needs --to-x and --to-y",
+                    ));
+                }
+            },
+            MouseOpArg::Scroll => DesktopAction::ScrollAt {
+                at,
+                direction: self.direction.into(),
+                amount: self.amount,
+            },
+        })
+    }
+}
+
+#[derive(Args)]
+pub struct OcrArgs {
+    #[command(flatten)]
+    pub scope: ScopeArgs,
+    /// Monitor index.
+    #[arg(long, conflicts_with_all = ["window", "process", "hwnd", "region", "desktop"])]
+    pub monitor: Option<u32>,
+    /// Physical desktop region X,Y,WIDTH,HEIGHT.
+    #[arg(
+        long,
+        value_parser = parse_region,
+        allow_hyphen_values = true,
+        conflicts_with_all = ["window", "process", "hwnd", "desktop"]
+    )]
+    pub region: Option<winwright_contracts::geometry::PhysicalRect>,
+    /// Every monitor composed into one image.
+    #[arg(long, conflicts_with_all = ["window", "process", "hwnd"])]
+    pub desktop: bool,
+    /// Return only matching words/lines (case-insensitive) with click screen coordinates.
+    #[arg(long)]
+    pub find: Option<String>,
+}
+
+impl OcrArgs {
+    pub fn target(&self) -> WinwrightResult<winwright_contracts::capture::ScreenshotTarget> {
+        use winwright_contracts::capture::ScreenshotTarget;
+        if self.scope.all_windows {
+            return Err(WinwrightError::invalid(
+                "ocr takes one window; use --desktop for every monitor",
+            ));
+        }
+        let selector = self.scope.selector();
+        Ok(if let Some(m) = self.monitor {
+            ScreenshotTarget::Monitor(m)
+        } else if let Some(r) = self.region {
+            ScreenshotTarget::Region(r)
+        } else if self.desktop {
+            ScreenshotTarget::Desktop
+        } else if !selector.is_empty() {
+            ScreenshotTarget::Window(selector)
+        } else {
+            ScreenshotTarget::Active
         })
     }
 }

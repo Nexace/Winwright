@@ -19,6 +19,9 @@ const MAX_NAME_CHARS: usize = 120;
 const MAX_VALUE_CHARS: usize = 120;
 /// Non-list containers get a generous cap so one pathological pane cannot eat the budget.
 const GENERIC_CHILD_CAP_FACTOR: u32 = 5;
+/// Web documents contain many sibling regions, dialogs, iframes, and controls.
+const DOC_CHILD_CAP_FACTOR: u32 = 10;
+const MIN_DOC_CHILD_CAP: u32 = 200;
 
 pub fn fingerprint_step(parent: u64, props: &UiProps) -> u64 {
     let mut h = DefaultHasher::new();
@@ -93,6 +96,33 @@ fn is_actionable(props: &UiProps) -> bool {
     props.patterns.iter().any(|p| p.is_actionable())
 }
 
+fn is_expanded_popup_item(role: ControlRole) -> bool {
+    matches!(
+        role,
+        ControlRole::ListItem
+            | ControlRole::MenuItem
+            | ControlRole::TreeItem
+            | ControlRole::DataItem
+            | ControlRole::List
+            | ControlRole::Menu
+    )
+}
+
+/// Retention priority when a non-list container exceeds its child cap (lower = kept first).
+fn child_priority(node: &UiNode) -> u8 {
+    let p = &node.props;
+    if matches!(
+        p.role,
+        ControlRole::Dialog | ControlRole::Document | ControlRole::Menu
+    ) {
+        0
+    } else if p.role.is_interactive() || is_actionable(p) || p.is_canvas_like() {
+        1
+    } else {
+        2
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Decision {
     Keep,
@@ -102,15 +132,22 @@ enum Decision {
     Prune,
 }
 
-fn decide(node: &UiNode, is_root: bool, parent_name: &str, req: &SnapshotRequest) -> Decision {
+fn decide(
+    node: &UiNode,
+    is_root: bool,
+    parent_name: &str,
+    in_expanded_popup: bool,
+    req: &SnapshotRequest,
+) -> Decision {
     let p = &node.props;
     if is_root {
         return Decision::Keep;
     }
-    if p.offscreen && !req.include_offscreen {
+    let keep_popup_item = in_expanded_popup && is_expanded_popup_item(p.role);
+    if p.offscreen && !req.include_offscreen && !keep_popup_item {
         return Decision::Prune;
     }
-    if p.bounds.is_none() && !req.include_offscreen && !req.raw_debug {
+    if p.bounds.is_none() && !req.include_offscreen && !req.raw_debug && !keep_popup_item {
         return if node.children.is_empty() {
             Decision::Prune
         } else {
@@ -139,7 +176,7 @@ fn decide(node: &UiNode, is_root: bool, parent_name: &str, req: &SnapshotRequest
             }
         }
         role if role.is_interactive() => Decision::Keep,
-        _ if is_actionable(p) => Decision::Keep,
+        _ if is_actionable(p) || p.is_canvas_like() => Decision::Keep,
         _ if named && !req.interactive_only => Decision::Keep,
         _ if named => Decision::KeepIfChildren,
         _ => Decision::Flatten,
@@ -203,7 +240,7 @@ impl<'r> Compressor<'r> {
         self.truncated |= tree.truncated;
         let mut budget = self.req.max_nodes.saturating_sub(self.emitted);
         let mut sels = Vec::new();
-        self.select(&tree.root, true, "", 0, &mut budget, &mut sels);
+        self.select(&tree.root, true, "", 0, 0, false, &mut budget, &mut sels);
         for sel in &sels {
             let node = self.render(sel, 0, "", refs);
             if self.first_root_ref.is_none() {
@@ -232,12 +269,15 @@ impl<'r> Compressor<'r> {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn select<'a>(
         &mut self,
         node: &'a UiNode,
         is_root: bool,
         parent_name: &str,
         parent_fp: u64,
+        depth: u32,
+        in_expanded_popup: bool,
         budget: &mut u32,
         out: &mut Vec<Sel<'a>>,
     ) {
@@ -245,7 +285,7 @@ impl<'r> Compressor<'r> {
             self.truncated = true;
             return;
         }
-        let decision = decide(node, is_root, parent_name, self.req);
+        let decision = decide(node, is_root, parent_name, in_expanded_popup, self.req);
         if decision == Decision::Prune {
             return;
         }
@@ -255,20 +295,43 @@ impl<'r> Compressor<'r> {
         } else {
             node.props.name.as_str()
         };
+        let child_expanded_popup = (node.props.expand_state == Some(ExpandState::Expanded)
+            && matches!(
+                node.props.role,
+                ControlRole::ComboBox | ControlRole::List | ControlRole::Menu
+            ))
+            || (in_expanded_popup
+                && matches!(node.props.role, ControlRole::List | ControlRole::Menu));
 
         if decision == Decision::Flatten {
             self.truncated |=
                 !is_list_like(node.props.role) && node.children_total > self.raw_child_cap;
+            // Flattened containers do not consume compacted depth.
             for child in &node.children {
-                self.select(child, false, own_name, fingerprint, budget, out);
+                self.select(
+                    child,
+                    false,
+                    own_name,
+                    fingerprint,
+                    depth,
+                    child_expanded_popup,
+                    budget,
+                    out,
+                );
             }
             return;
         }
 
         // Reserve this node's slot before children so the budget is honest.
         *budget -= 1;
-        let cap = if is_list_like(node.props.role) {
+        let list_like = is_list_like(node.props.role);
+        let cap = if list_like {
             self.req.max_list_items
+        } else if node.props.role == ControlRole::Document {
+            self.req
+                .max_list_items
+                .saturating_mul(DOC_CHILD_CAP_FACTOR)
+                .max(MIN_DOC_CHILD_CAP)
         } else {
             self.req
                 .max_list_items
@@ -279,30 +342,82 @@ impl<'r> Compressor<'r> {
         let mut children = Vec::new();
         let mut list_truncated = false;
         let mut folded = 0u32;
-        for child in &node.children {
-            if fold_cells && is_cell(child) {
-                folded += 1;
-                let value = child.props.value.as_deref().unwrap_or_default();
-                if !value.is_empty() && value != node.props.name {
-                    cells.push(CellValue {
-                        name: truncate(&child.props.name, MAX_NAME_CHARS),
-                        value: truncate(value, MAX_VALUE_CHARS),
-                    });
+        if depth + 1 >= self.req.max_depth {
+            if node.children.iter().any(|c| {
+                decide(c, false, own_name, child_expanded_popup, self.req) != Decision::Prune
+            }) {
+                self.truncated = true;
+            }
+        } else if !list_like && !fold_cells && node.children.len() > cap as usize {
+            // Keep dialogs, iframes, and interactive controls ahead of plain labels when capping.
+            let mut order: Vec<usize> = (0..node.children.len()).collect();
+            order.sort_by_key(|&i| (child_priority(&node.children[i]), i));
+            let mut kept_with_idx: Vec<(usize, Sel<'a>)> = Vec::new();
+            for idx in order {
+                let child = &node.children[idx];
+                if kept_with_idx.len() as u32 >= cap {
+                    if decide(child, false, own_name, child_expanded_popup, self.req)
+                        != Decision::Prune
+                    {
+                        list_truncated = true;
+                    }
+                    continue;
                 }
-                continue;
+                let mut tmp = Vec::new();
+                self.select(
+                    child,
+                    false,
+                    own_name,
+                    fingerprint,
+                    depth + 1,
+                    child_expanded_popup,
+                    budget,
+                    &mut tmp,
+                );
+                for sel in tmp {
+                    kept_with_idx.push((idx, sel));
+                }
             }
-            if children.len() as u32 >= cap {
+            if kept_with_idx.len() as u32 > cap {
+                kept_with_idx.truncate(cap as usize);
                 list_truncated = true;
-                break;
             }
-            self.select(child, false, own_name, fingerprint, budget, &mut children);
-        }
-        if children.len() as u32 > cap {
-            children.truncate(cap as usize);
-            list_truncated = true;
+            kept_with_idx.sort_by_key(|(idx, _)| *idx);
+            children = kept_with_idx.into_iter().map(|(_, s)| s).collect();
+        } else {
+            for child in &node.children {
+                if fold_cells && is_cell(child) {
+                    folded += 1;
+                    let value = child.props.value.as_deref().unwrap_or_default();
+                    if !value.is_empty() && value != node.props.name {
+                        cells.push(CellValue {
+                            name: truncate(&child.props.name, MAX_NAME_CHARS),
+                            value: truncate(value, MAX_VALUE_CHARS),
+                        });
+                    }
+                    continue;
+                }
+                if children.len() as u32 >= cap {
+                    list_truncated = true;
+                    break;
+                }
+                self.select(
+                    child,
+                    false,
+                    own_name,
+                    fingerprint,
+                    depth + 1,
+                    child_expanded_popup,
+                    budget,
+                    &mut children,
+                );
+            }
+            if children.len() as u32 > cap {
+                children.truncate(cap as usize);
+                list_truncated = true;
+            }
         }
         let provider_total = node.children_total.max(node.children.len() as u32);
-        let list_like = is_list_like(node.props.role);
         // Lists report their real size when not every item is shown (offscreen or uncaptured;
         // cells folded into this line count as shown). Other containers stay quiet about
         // skipped offscreen children, but children the capture never visited truncate them.
@@ -763,5 +878,103 @@ mod tests {
             root.children[2].element.path,
             "Dialog \"Save As\" > Button \"Save\""
         );
+    }
+
+    #[test]
+    fn max_depth_counts_compacted_depth_after_flattening() {
+        let mut b = B { next: 0 };
+        let deep_btn = b.node(ControlRole::Button, "7", vec![]);
+        let inner = b.node(ControlRole::Pane, "", vec![deep_btn]);
+        let outer = b.node(ControlRole::Pane, "", vec![inner]);
+        let nested_child = b.node(ControlRole::Button, "Deep", vec![]);
+        let named_panel = b.node(ControlRole::Group, "Panel", vec![nested_child]);
+        let t = tree(b.node(ControlRole::Window, "Calculator", vec![outer, named_panel]));
+        let req = SnapshotRequest {
+            max_depth: 2,
+            interactive_only: false,
+            ..Default::default()
+        };
+        let mut refs = RefTable::default();
+        let (text, _) = compress(&t, &req, &mut refs);
+        assert!(text.contains("BUTTON \"7\""), "{text}");
+        assert!(text.contains("GROUP \"Panel\""), "{text}");
+        assert!(!text.contains("BUTTON \"Deep\""), "{text}");
+    }
+
+    #[test]
+    fn paint_canvas_pane_is_preserved() {
+        let mut b = B { next: 0 };
+        let mut canvas = b.node(ControlRole::Pane, "Using Brush tool on Canvas", vec![]);
+        canvas.props.bounds = Some(PhysicalRect::new(0, 0, 800, 600));
+        let mut classic = b.node(ControlRole::Pane, "", vec![]);
+        classic.props.class_name = "MSPaintView".into();
+        classic.props.bounds = Some(PhysicalRect::new(0, 0, 800, 600));
+        let mut small = b.node(ControlRole::Pane, "Canvas", vec![]);
+        small.props.bounds = Some(PhysicalRect::new(0, 0, 20, 20));
+        let t = tree(b.node(ControlRole::Window, "Paint", vec![canvas, classic, small]));
+        let mut refs = RefTable::default();
+        let (text, _) = compress(&t, &SnapshotRequest::default(), &mut refs);
+        assert!(text.contains("Using Brush tool on Canvas"), "{text}");
+        assert_eq!(text.matches("PANE").count(), 2, "{text}");
+    }
+
+    #[test]
+    fn expanded_popup_items_stay_visible_even_when_offscreen() {
+        let mut b = B { next: 0 };
+        let items: Vec<UiNode> = ["Red", "Green", "Blue"]
+            .into_iter()
+            .map(|name| {
+                let mut item = b.node(ControlRole::ListItem, name, vec![]);
+                item.props.offscreen = true;
+                item.props.bounds = None;
+                item
+            })
+            .collect();
+        let mut list = b.node(ControlRole::List, "", items);
+        list.props.offscreen = true;
+        list.props.bounds = None;
+        let mut combo = b.node(ControlRole::ComboBox, "Color", vec![list]);
+        combo.props.expand_state = Some(ExpandState::Expanded);
+        let t = tree(b.node(ControlRole::Window, "Edge", vec![combo]));
+        let mut refs = RefTable::default();
+        let (text, _) = compress(&t, &SnapshotRequest::default(), &mut refs);
+        for color in ["Red", "Green", "Blue"] {
+            assert!(text.contains(color), "missing {color}: {text}");
+        }
+        assert!(!text.contains("showing=0"), "{text}");
+    }
+
+    #[test]
+    fn document_truncation_prioritizes_dialogs_and_interactive_controls() {
+        let mut b = B { next: 0 };
+        let mut kids: Vec<UiNode> = (0..120)
+            .map(|i| b.node(ControlRole::Text, &format!("t{i}"), vec![]))
+            .collect();
+        kids.push(b.node(ControlRole::Button, "Submit", vec![]));
+        kids.push(b.node(ControlRole::Dialog, "Confirm Modal", vec![]));
+        let doc = b.node(ControlRole::Document, "Page", kids);
+        let t = tree(b.node(ControlRole::Window, "Edge", vec![doc]));
+        let req = SnapshotRequest {
+            max_list_items: 5,
+            ..Default::default()
+        };
+        let mut refs = RefTable::default();
+        let (text, _) = compress(&t, &req, &mut refs);
+        assert!(text.contains("BUTTON \"Submit\""), "{text}");
+        assert!(text.contains("DIALOG \"Confirm Modal\""), "{text}");
+    }
+
+    #[test]
+    fn document_child_cap_exceeds_generic_container_cap() {
+        let mut b = B { next: 0 };
+        let kids: Vec<UiNode> = (0..99)
+            .map(|i| b.node(ControlRole::Button, &format!("b{i}"), vec![]))
+            .collect();
+        let doc = b.node(ControlRole::Document, "Web page", kids);
+        let t = tree(b.node(ControlRole::Window, "Edge", vec![doc]));
+        let mut refs = RefTable::default();
+        let (text, _) = compress(&t, &SnapshotRequest::default(), &mut refs);
+        assert!(text.contains("BUTTON \"b98\""), "{text}");
+        assert!(!text.contains("showing="), "{text}");
     }
 }

@@ -45,6 +45,7 @@ impl ElementTarget {
             (Some(_), None) => Ok(()),
             (None, Some(l)) => l.validate(),
             (Some(_), Some(_)) => Err("give either ref or locator, not both".into()),
+            (None, None) if matches!(self.scope, SnapshotTarget::Window(_)) => Ok(()),
             (None, None) => Err("a target needs a ref or a locator".into()),
         }
     }

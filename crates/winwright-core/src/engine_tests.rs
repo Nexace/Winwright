@@ -90,6 +90,8 @@ struct State {
     executed: Vec<String>,
     captured_roots: Vec<TreeRoot>,
     privileged: bool,
+    /// Optional virtual screen bounds returned by `WindowBackend::virtual_screen`.
+    virtual_screen: Option<PhysicalRect>,
     /// Pattern calls cannot re-read the element (`props_after` is `None`).
     blind: bool,
     /// Toggle calls are accepted but the state does not change (yet).
@@ -175,6 +177,7 @@ impl Fake {
                 executed: Vec::new(),
                 captured_roots: Vec::new(),
                 privileged: false,
+                virtual_screen: None,
                 blind: false,
                 inert_toggle: false,
                 stale_readback: false,
@@ -304,6 +307,9 @@ impl WindowBackend for Fake {
             y: 5,
         })
     }
+    fn virtual_screen(&self) -> Option<PhysicalRect> {
+        self.s().virtual_screen
+    }
     fn process_name(&self, pid: u32) -> String {
         match pid {
             OTHER_WINWRIGHT => "winwright.exe".into(),
@@ -357,6 +363,10 @@ impl UiAutomationBackend for Fake {
             .events
             .clone()
             .map(|rx| EventSubscription::new(rx, || {}))
+    }
+
+    fn event_generation(&self) -> Option<u64> {
+        self.s().events.as_ref().map(|rx| *rx.borrow())
     }
 
     fn capture_tree<'a>(
@@ -1171,7 +1181,7 @@ async fn physical_paths_need_an_input_backend() {
 #[tokio::test]
 async fn window_close_is_verified() {
     let fake = Fake::new();
-    let engine = engine(&fake);
+    let engine = engine(&fake).with_confirmer(confirmer(true));
     let session = engine.session(&sid(), "test").unwrap();
     let r = engine
         .window_action(
@@ -3048,6 +3058,98 @@ async fn failed_memory_save_keeps_recorded_tools_for_retry() {
 }
 
 #[tokio::test]
+async fn failed_tool_calls_are_not_recorded_in_memory_workflow() {
+    let fake = Fake::new();
+    let memory = Arc::new(FakeMemory::default());
+    let engine = engine(&fake).with_memory(memory.clone());
+    let session = engine.session(&sid(), "test").unwrap();
+    assert!(
+        engine
+            .execute(&session, click(by("Button", "Does Not Exist")))
+            .await
+            .is_err()
+    );
+    engine
+        .execute(&session, click(by("Button", "Target")))
+        .await
+        .unwrap();
+    engine
+        .memory_save(&session, save_request("Mixed"), None)
+        .await
+        .unwrap();
+    let saved = memory.saved.lock().unwrap();
+    assert_eq!(saved[0].tools, ["winwright desktop_click"]);
+}
+
+#[tokio::test]
+async fn offscreen_items_can_be_scrolled_and_clicked_by_locator() {
+    let fake = Fake::new();
+    {
+        let mut s = fake.s();
+        let mut item = el(
+            ControlRole::ListItem,
+            "Hidden Row",
+            "",
+            &[UiPattern::SelectionItem, UiPattern::ScrollItem],
+        );
+        item.offscreen = true;
+        s.els.insert(71, item);
+        s.els.get_mut(&1).unwrap().children.push(71);
+    }
+    let engine = engine(&fake);
+    let session = engine.session(&sid(), "test").unwrap();
+    engine
+        .execute(
+            &session,
+            DesktopAction::ScrollIntoView {
+                target: by("ListItem", "Hidden Row"),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!fake.s().els[&71].offscreen);
+    fake.s().els.get_mut(&71).unwrap().offscreen = true;
+    engine
+        .execute(&session, click(by("ListItem", "Hidden Row")))
+        .await
+        .unwrap();
+    assert!(!fake.s().els[&71].offscreen);
+}
+
+#[tokio::test]
+async fn out_of_bounds_inspect_and_mouse_coordinates_are_rejected() {
+    let fake = Fake::new();
+    fake.s().virtual_screen = Some(PhysicalRect::new(-1920, 0, 1920, 1080));
+    let engine = engine(&fake);
+    let session = engine.session(&sid(), "test").unwrap();
+    for bad in [
+        PhysicalPoint { x: -50, y: -50 },
+        PhysicalPoint {
+            x: 99_999,
+            y: 99_999,
+        },
+    ] {
+        let err = engine
+            .inspect(&session, InspectRequest::Point(bad))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code().as_str(), "INVALID_REQUEST", "{bad:?}: {err}");
+        let pt = winwright_contracts::action::ScreenPoint {
+            x: bad.x,
+            y: bad.y,
+            window: None,
+        };
+        let err = engine.screen_point(&pt).unwrap_err();
+        assert_eq!(err.code().as_str(), "INVALID_REQUEST", "{bad:?}: {err}");
+    }
+    let neg_monitor = PhysicalPoint { x: -100, y: 500 };
+    engine
+        .inspect(&session, InspectRequest::Point(neg_monitor))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn select_prefers_unicode_case_insensitive_exact_match() {
     let fake = Fake::new();
     {
@@ -3176,4 +3278,339 @@ fn engine_with(fake: &Arc<Fake>, taint: std::path::PathBuf, memory: Arc<FakeMemo
         .with_confirmer(confirmer(false))
         .with_taint_file(taint)
         .with_memory(memory)
+}
+
+#[tokio::test]
+async fn snapshot_diff_skips_rewalk_when_event_generation_unchanged() {
+    let fake = Fake::new();
+    let (tx, rx) = tokio::sync::watch::channel(0u64);
+    fake.s().events = Some(rx);
+    let eng = engine(&fake);
+    let session = eng.session(&sid(), "test").unwrap();
+
+    let first = eng
+        .snapshot(&session, SnapshotRequest::default())
+        .await
+        .unwrap();
+    assert!(first.diff.is_none());
+    let walks_after_first = fake.s().captured_roots.len();
+    assert_eq!(walks_after_first, 1);
+
+    let diff_req = SnapshotRequest {
+        diff: true,
+        ..SnapshotRequest::default()
+    };
+    let unchanged = eng.snapshot(&session, diff_req.clone()).await.unwrap();
+    assert_eq!(
+        fake.s().captured_roots.len(),
+        walks_after_first,
+        "no re-walk when event gen unchanged"
+    );
+    assert!(unchanged.diff.as_deref().unwrap().contains("(no changes)"));
+    assert_eq!(
+        unchanged.active_window.as_ref().unwrap().reference,
+        first.active_window.as_ref().unwrap().reference
+    );
+
+    // Event bump forces a re-walk and reports the change.
+    tx.send_modify(|n| *n += 1);
+    fake.s().els.get_mut(&1).unwrap().name = "Changed Title".into();
+    let changed = eng.snapshot(&session, diff_req.clone()).await.unwrap();
+    assert_eq!(fake.s().captured_roots.len(), walks_after_first + 1);
+    assert!(changed.diff.as_deref().unwrap().contains("Changed Title"));
+
+    // Missing event subscription always falls back to a re-walk (never stale).
+    fake.s().events = None;
+    let fallback = eng.snapshot(&session, diff_req).await.unwrap();
+    assert_eq!(fake.s().captured_roots.len(), walks_after_first + 2);
+    assert!(fallback.diff.as_deref().unwrap().contains("(no changes)"));
+}
+
+#[tokio::test]
+async fn offscreen_win32_combo_select_uses_post_scroll_point_and_value_fallback() {
+    struct ComboUia {
+        state: Mutex<ComboState>,
+        virtual_screen: PhysicalRect,
+    }
+    struct ComboState {
+        combo_value: String,
+        item_offscreen: bool,
+        item_bounds: PhysicalRect,
+        scroll_moves_onscreen: bool,
+        scrolls: usize,
+        selects: usize,
+        set_values: Vec<String>,
+    }
+    impl ComboUia {
+        fn combo_props(&self, s: &ComboState) -> UiProps {
+            UiProps {
+                role: ControlRole::ComboBox,
+                name: "Font:".into(),
+                automation_id: "1136".into(),
+                framework_id: "Win32".into(),
+                enabled: true,
+                bounds: Some(PhysicalRect::new(100, 100, 300, 260)),
+                patterns: vec![UiPattern::Value],
+                value: Some(s.combo_value.clone()),
+                value_read_only: Some(false),
+                runtime_id: vec![10],
+                ..Default::default()
+            }
+        }
+        fn item_props(&self, s: &ComboState) -> UiProps {
+            UiProps {
+                role: ControlRole::ListItem,
+                name: "Arial".into(),
+                framework_id: "Win32".into(),
+                enabled: true,
+                offscreen: s.item_offscreen,
+                bounds: Some(s.item_bounds),
+                patterns: vec![UiPattern::SelectionItem, UiPattern::ScrollItem],
+                selected: Some(false),
+                runtime_id: vec![11],
+                ..Default::default()
+            }
+        }
+    }
+    impl UiAutomationBackend for ComboUia {
+        fn worker_epoch(&self) -> u64 {
+            1
+        }
+        fn capture_tree<'a>(
+            &'a self,
+            request: UiTreeRequest,
+            _: &'a OperationContext,
+        ) -> BackendFuture<'a, UiTree> {
+            let s = self.state.lock().unwrap();
+            let item = UiNode {
+                key: ElementKey {
+                    worker_epoch: 1,
+                    slot: 11,
+                },
+                props: self.item_props(&s),
+                children_total: 0,
+                children: vec![],
+            };
+            let combo = UiNode {
+                key: ElementKey {
+                    worker_epoch: 1,
+                    slot: 10,
+                },
+                props: self.combo_props(&s),
+                children_total: 1,
+                children: vec![item],
+            };
+            let root = match request.root {
+                TreeRoot::Element(k) if k.slot == 10 => combo,
+                _ => UiNode {
+                    key: ElementKey {
+                        worker_epoch: 1,
+                        slot: 1,
+                    },
+                    props: UiProps {
+                        role: ControlRole::Dialog,
+                        name: "Font".into(),
+                        enabled: true,
+                        bounds: Some(self.virtual_screen),
+                        runtime_id: vec![1],
+                        ..Default::default()
+                    },
+                    children_total: 1,
+                    children: vec![combo],
+                },
+            };
+            Box::pin(async move {
+                Ok(UiTree {
+                    root,
+                    node_count: 3,
+                    truncated: false,
+                })
+            })
+        }
+        fn inspect<'a>(
+            &'a self,
+            _: InspectTarget,
+            _: &'a OperationContext,
+        ) -> BackendFuture<'a, UiInspection> {
+            Box::pin(async { Err(WinwrightError::invalid("unused")) })
+        }
+        fn release<'a>(&'a self, _: Vec<ElementKey>) -> BackendFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn refresh<'a>(
+            &'a self,
+            key: ElementKey,
+            _: &'a OperationContext,
+        ) -> BackendFuture<'a, UiProps> {
+            let s = self.state.lock().unwrap();
+            let props = if key.slot == 11 {
+                self.item_props(&s)
+            } else {
+                self.combo_props(&s)
+            };
+            Box::pin(async move { Ok(props) })
+        }
+        fn execute_pattern<'a>(
+            &'a self,
+            key: ElementKey,
+            action: UiPatternAction,
+            _: &'a OperationContext,
+        ) -> BackendFuture<'a, UiActionOutcome> {
+            let mut s = self.state.lock().unwrap();
+            match action {
+                UiPatternAction::ScrollIntoView if key.slot == 11 => {
+                    s.scrolls += 1;
+                    if s.scroll_moves_onscreen {
+                        s.item_offscreen = false;
+                        s.item_bounds = PhysicalRect::new(110, 150, 290, 174);
+                    }
+                }
+                UiPatternAction::Select if key.slot == 11 => {
+                    s.selects += 1;
+                    // Simulate Win32 ListBox ignoring Select without CBN_SELCHANGE.
+                }
+                UiPatternAction::SetValue(v) if key.slot == 10 => {
+                    s.set_values.push(v.clone());
+                    s.combo_value = v;
+                }
+                _ => {}
+            }
+            let props_after = Some(if key.slot == 11 {
+                self.item_props(&s)
+            } else {
+                self.combo_props(&s)
+            });
+            Box::pin(async move {
+                Ok(UiActionOutcome {
+                    props_after,
+                    text: None,
+                    point: None,
+                })
+            })
+        }
+    }
+
+    struct CommitClickInput {
+        uia: Arc<ComboUia>,
+        clicks: Mutex<Vec<PhysicalPoint>>,
+    }
+    impl InputBackend for CommitClickInput {
+        fn move_to<'a>(
+            &'a self,
+            _: PhysicalPoint,
+            _: &'a OperationContext,
+        ) -> BackendFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn click<'a>(
+            &'a self,
+            p: PhysicalPoint,
+            _: MouseButton,
+            _: u32,
+            _: &'a OperationContext,
+        ) -> BackendFuture<'a, ()> {
+            self.clicks.lock().unwrap().push(p);
+            let mut s = self.uia.state.lock().unwrap();
+            if !s.item_offscreen && s.item_bounds.contains(p) {
+                s.combo_value = "Arial".into();
+            }
+            Box::pin(async { Ok(()) })
+        }
+        fn drag<'a>(
+            &'a self,
+            _: PhysicalPoint,
+            _: PhysicalPoint,
+            _: MouseButton,
+            _: Duration,
+            _: &'a OperationContext,
+        ) -> BackendFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn scroll<'a>(
+            &'a self,
+            _: PhysicalPoint,
+            _: i32,
+            _: i32,
+            _: &'a OperationContext,
+        ) -> BackendFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn press_keys<'a>(&'a self, _: &[Key], _: &'a OperationContext) -> BackendFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn type_text<'a>(&'a self, _: &str, _: &'a OperationContext) -> BackendFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn release_all(&self) -> WinwrightResult<()> {
+            Ok(())
+        }
+    }
+
+    let make_engine = |scroll_moves_onscreen: bool| {
+        let uia = Arc::new(ComboUia {
+            state: Mutex::new(ComboState {
+                combo_value: "Consolas".into(),
+                item_offscreen: true,
+                // Pre-scroll off-screen rectangle above the dialog.
+                item_bounds: PhysicalRect::new(110, -40, 290, -16),
+                scroll_moves_onscreen,
+                scrolls: 0,
+                selects: 0,
+                set_values: vec![],
+            }),
+            virtual_screen: PhysicalRect::new(0, 0, 1920, 1080),
+        });
+        let input = Arc::new(CommitClickInput {
+            uia: Arc::clone(&uia),
+            clicks: Mutex::new(vec![]),
+        });
+        let eng = Engine::new(
+            Config::default(),
+            Fake::new() as Arc<dyn WindowBackend>,
+            Arc::clone(&uia) as Arc<dyn UiAutomationBackend>,
+        )
+        .with_input(Arc::clone(&input) as Arc<dyn InputBackend>);
+        (eng, uia, input)
+    };
+
+    // Case 1: ScrollIntoView brings Arial on-screen; fallback clicks the post-scroll center.
+    let (eng, uia, input) = make_engine(true);
+    let session = eng.session(&sid(), "test").unwrap();
+    let res = eng
+        .execute(
+            &session,
+            DesktopAction::Select {
+                target: by("ComboBox", "Font:"),
+                option: Some("Arial".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(res.verified, "{res:?}");
+    assert_eq!(
+        *input.clicks.lock().unwrap(),
+        vec![PhysicalPoint { x: 200, y: 162 }]
+    );
+    assert_eq!(uia.state.lock().unwrap().combo_value, "Arial");
+    assert!(uia.state.lock().unwrap().set_values.is_empty());
+
+    // Case 2: Option stays off-screen; never clicks stale coords, falls back to SetValue.
+    let (eng, uia, input) = make_engine(false);
+    let session = eng.session(&sid(), "test").unwrap();
+    let res = eng
+        .execute(
+            &session,
+            DesktopAction::Select {
+                target: by("ComboBox", "Font:"),
+                option: Some("Arial".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(res.verified, "{res:?}");
+    assert!(input.clicks.lock().unwrap().is_empty());
+    assert_eq!(
+        uia.state.lock().unwrap().set_values,
+        vec!["Arial".to_owned()]
+    );
 }
