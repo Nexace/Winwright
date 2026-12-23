@@ -22,7 +22,9 @@ Windows 10 or 11, 64-bit (x64 and ARM64). Tested on Windows 11.
 
 ## Demo
 
-<!-- DEMO: Director's v1.1.0 video/GIF goes here -->
+![Winwright driving Windows apps locally](docs/assets/winwright-demo.gif)
+
+[Watch the 720p demo video with audio](docs/assets/winwright-demo.mp4).
 
 ## Install
 
