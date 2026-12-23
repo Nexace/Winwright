@@ -2,12 +2,18 @@ PackageIdentifier: Nexace.Winwright
 PackageVersion: {VERSION}
 InstallerType: zip
 NestedInstallerType: portable
-NestedInstallerFiles:
-  - RelativeFilePath: winwright-v{VERSION}-windows-x64\winwright.exe
-    PortableCommandAlias: winwright
 Installers:
   - Architecture: x64
     InstallerUrl: https://github.com/Nexace/winwright/releases/download/v{VERSION}/winwright-v{VERSION}-windows-x64.zip
-    InstallerSha256: {SHA256}
+    InstallerSha256: {SHA256_X64}
+    NestedInstallerFiles:
+      - RelativeFilePath: winwright-v{VERSION}-windows-x64\winwright.exe
+        PortableCommandAlias: winwright
+  - Architecture: arm64
+    InstallerUrl: https://github.com/Nexace/winwright/releases/download/v{VERSION}/winwright-v{VERSION}-windows-arm64.zip
+    InstallerSha256: {SHA256_ARM64}
+    NestedInstallerFiles:
+      - RelativeFilePath: winwright-v{VERSION}-windows-arm64\winwright.exe
+        PortableCommandAlias: winwright
 ManifestType: installer
 ManifestVersion: 1.6.0
