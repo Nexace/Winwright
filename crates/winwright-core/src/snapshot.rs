@@ -22,7 +22,6 @@ const GENERIC_CHILD_CAP_FACTOR: u32 = 5;
 /// Web documents contain many sibling regions, dialogs, iframes, and controls.
 const DOC_CHILD_CAP_FACTOR: u32 = 10;
 const MIN_DOC_CHILD_CAP: u32 = 200;
-const MIN_CANVAS_SIDE: i32 = 100;
 
 pub fn fingerprint_step(parent: u64, props: &UiProps) -> u64 {
     let mut h = DefaultHasher::new();
@@ -97,23 +96,6 @@ fn is_actionable(props: &UiProps) -> bool {
     props.patterns.iter().any(|p| p.is_actionable())
 }
 
-/// Preserves drawable canvas surfaces (e.g. Paint's `Canvas` / `MSPaintView` pane) that carry
-/// no UIA children or actionable patterns.
-fn is_canvas(props: &UiProps) -> bool {
-    if !matches!(props.role, ControlRole::Pane | ControlRole::Custom) {
-        return false;
-    }
-    let Some(b) = props.bounds else {
-        return false;
-    };
-    if b.width() < MIN_CANVAS_SIDE || b.height() < MIN_CANVAS_SIDE {
-        return false;
-    }
-    let name = props.name.to_ascii_lowercase();
-    let class = props.class_name.to_ascii_lowercase();
-    name.contains("canvas") || class.contains("canvas") || class.contains("mspaintview")
-}
-
 fn is_expanded_popup_item(role: ControlRole) -> bool {
     matches!(
         role,
@@ -134,7 +116,7 @@ fn child_priority(node: &UiNode) -> u8 {
         ControlRole::Dialog | ControlRole::Document | ControlRole::Menu
     ) {
         0
-    } else if p.role.is_interactive() || is_actionable(p) || is_canvas(p) {
+    } else if p.role.is_interactive() || is_actionable(p) || p.is_canvas_like() {
         1
     } else {
         2
@@ -194,7 +176,7 @@ fn decide(
             }
         }
         role if role.is_interactive() => Decision::Keep,
-        _ if is_actionable(p) || is_canvas(p) => Decision::Keep,
+        _ if is_actionable(p) || p.is_canvas_like() => Decision::Keep,
         _ if named && !req.interactive_only => Decision::Keep,
         _ if named => Decision::KeepIfChildren,
         _ => Decision::Flatten,

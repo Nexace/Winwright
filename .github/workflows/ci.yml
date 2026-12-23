@@ -19,3 +19,31 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      - name: Build CLI
+        run: cargo build -p winwright-cli --locked
+      # Headless-safe: these only print and exit; none opens a window, starts the daemon,
+      # or touches UI Automation.
+      - name: CLI smoke test
+        shell: pwsh
+        run: |
+          $exe = "target\debug\winwright.exe"
+          $want = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $version = (& $exe version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "winwright version exited with $LASTEXITCODE" }
+          if ($version -ne "winwright $want") { throw "unexpected version output: '$version' (want 'winwright $want')" }
+          Write-Host $version
+          $help = @{
+            "--help"       = @("--help")
+            "serve --help" = @("serve", "--help")
+            "ocr --help"   = @("ocr", "--help")
+            "drag --help"  = @("drag", "--help")
+            "hover --help" = @("hover", "--help")
+            "mouse --help" = @("mouse", "--help")
+          }
+          foreach ($name in $help.Keys) {
+            $args = $help[$name]
+            $out = & $exe @args
+            if ($LASTEXITCODE -ne 0) { throw "winwright $name exited with $LASTEXITCODE" }
+            if (-not $out) { throw "winwright $name printed nothing" }
+            Write-Host "ok: winwright $name"
+          }

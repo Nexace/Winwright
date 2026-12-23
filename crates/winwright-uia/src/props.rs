@@ -112,7 +112,6 @@ const EXTRA_INSPECT_PATTERNS: &[(UIA_PROPERTY_ID, UiPattern)] = &[
 
 /// Longest value string kept from a provider; snapshots truncate further for display.
 const MAX_VALUE_CHARS: usize = 1_024;
-const MIN_CANVAS_SIDE: i32 = 100;
 
 /// Builds a UIA cache request: slim for tree walks/snapshots (`full = false`), full for element
 /// inspection and pattern execution (`full = true`).
@@ -358,23 +357,6 @@ pub fn read_value(el: &IUIAutomationElement, props: &mut UiProps) {
     }
 }
 
-/// True for drawable canvas surfaces (e.g. Paint's `Canvas` / `MSPaintView`) that must never be
-/// pruned early even when they have no UIA children or patterns.
-pub fn is_canvas_like(props: &UiProps) -> bool {
-    if !matches!(props.role, ControlRole::Pane | ControlRole::Custom) {
-        return false;
-    }
-    let Some(b) = props.bounds else {
-        return false;
-    };
-    if b.width() < MIN_CANVAS_SIDE || b.height() < MIN_CANVAS_SIDE {
-        return false;
-    }
-    let name = props.name.to_ascii_lowercase();
-    let class = props.class_name.to_ascii_lowercase();
-    name.contains("canvas") || class.contains("canvas") || class.contains("mspaintview")
-}
-
 /// Roles that never need their children walked for a snapshot.
 pub fn skip_children(role: ControlRole) -> bool {
     matches!(
@@ -391,7 +373,7 @@ pub fn skip_children(role: ControlRole) -> bool {
 /// Never hides elements when `include_offscreen` (`includeHidden`) is requested, never drops
 /// expanded popups, and preserves canvas-like custom controls.
 pub fn prune_early(props: &UiProps, include_offscreen: bool, in_expanded_popup: bool) -> bool {
-    if include_offscreen || in_expanded_popup || is_canvas_like(props) {
+    if include_offscreen || in_expanded_popup || props.is_canvas_like() {
         return false;
     }
     if props.offscreen {
@@ -461,7 +443,7 @@ mod tests {
             bounds: Some(PhysicalRect::new(0, 0, 800, 600)),
             ..Default::default()
         };
-        assert!(is_canvas_like(&canvas));
+        assert!(canvas.is_canvas_like());
         assert!(!prune_early(&canvas, false, false));
 
         let keytip = UiProps {

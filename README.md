@@ -131,6 +131,47 @@ each report is also copied to Notion. `WINWRIGHT_MEMORY=0` turns memory off.
 with `winwright mcp --taint-file <path>` (it creates the file then); from that point every
 desktop change needs your yes. Apps that do not do this get the normal rules.
 
+## What's new in 1.0.0
+
+- **Faster command line: `winwright serve`.** A per-user daemon keeps a warm engine alive, so
+  repeated CLI commands skip the cold UI Automation and capture startup. Start it once
+  (`winwright serve`, or `winwright serve --idle-minutes 0` to keep it running); later commands
+  are forwarded to it automatically and fall back to running directly when it is not up. It
+  listens on `127.0.0.1` only, checks a random token kept in a user-private
+  `%LOCALAPPDATA%\winwright\daemon.json`, and exits after 10 idle minutes by default.
+- **CLI matches MCP for mouse and OCR.** `winwright ocr` reads text from a window, monitor,
+  region or the desktop with Windows OCR (`--find` returns matching text with click
+  coordinates). `winwright hover`, `winwright drag` and `winwright mouse` (move, click, drag,
+  scroll) take physical screen coordinates, or window-relative ones with `--window`.
+- **Instant fill for long text.** `fill` pastes long (over 32 characters), multiline
+  or non-ASCII text through the clipboard instead of typing it character by character, then put
+  your previous clipboard text back. If the clipboard holds non-text content, or the field is
+  sensitive, Winwright types instead.
+- **Screenshots of dialogs.** When Windows Graphics Capture refuses a window (modal dialogs
+  such as Save As, Font or Replace), window screenshots fall back to `PrintWindow`, then
+  `BitBlt`, instead of failing.
+- **Chromium and Electron apps.** When a Chromium/Electron window (Edge, VS Code, Discord,
+  Slack) exposes no page content, Winwright asks it to turn its accessibility tree on without
+  bringing it to the front, including while it is in the background.
+- **Mouse-shake emergency stop (opt-in).** With `security.mouse_jerk_stop: true` in
+  `%APPDATA%\winwright\config.json`, shaking the mouse quickly side to side (4 swings of at
+  least 250 px within 1.2 s) triggers the same emergency stop as Ctrl+Alt+Esc.
+- **Faster, quieter snapshots and diffs.** Snapshots read a slim property set, `diff: true`
+  uses UI Automation change events to skip re-walking an unchanged tree, and capture keeps warm
+  sessions between screenshots. `desktop_batch` steps can include `waitFor`. MCP tool
+  descriptions are shorter, so `tools/list` sends less.
+- **More reliable actions.** `--window`/`--process` bring the target window forward before
+  typing or pressing keys, `select --option` commits combo box choices, window titles match
+  despite zero-width characters, `--max-depth` counts the tree you see, quotes are kept when
+  typing, double- and right-clicks in File Explorer land on the item name, and elevated apps
+  report `UIPI_BLOCKED` instead of an empty tree.
+- **Security hardening.** Paths are checked after resolving symlinks, junctions, `..` and local
+  UNC aliases; `AppData\Local\Temp` scratch files are no longer treated as secrets; listing
+  secret folders, closing windows and launching with network-share arguments follow the
+  confirmation rules; `.bat`/`.cmd` files count as running commands.
+- **Overlay fix.** A highlight on a tall, narrow control could freeze the overlay thread and
+  with it Ctrl+Alt+Esc; that is fixed.
+
 ## Build from source
 
 Needs the Rust toolchain pinned in `rust-toolchain.toml` (MSVC) and the Windows SDK / C++
@@ -143,7 +184,8 @@ scripts\check.ps1 -Live                              # also the real-desktop tes
 ```
 
 The command line drives the same engine: `winwright windows`, `winwright snapshot`,
-`winwright inspect --under-cursor`, `winwright find --role Button --name Save`, and more
+`winwright inspect --under-cursor`, `winwright find --role Button --name Save`, `winwright ocr`,
+`winwright hover`, `winwright drag`, `winwright mouse`, and more
 (`winwright --help`). Logs go to stderr; set `WINWRIGHT_LOG=debug` for detail. Design notes
 live in [.gsd](.gsd) and app-by-app results in [docs/app-compatibility.md](docs/app-compatibility.md).
 
