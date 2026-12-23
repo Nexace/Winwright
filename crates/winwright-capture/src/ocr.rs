@@ -110,6 +110,18 @@ fn run_engine(
     Ok(ScreenText { language, lines })
 }
 
+/// Returns the BCP-47 language tags of installed Windows OCR recognizer packs.
+pub fn available_languages() -> Vec<String> {
+    OcrEngine::AvailableRecognizerLanguages()
+        .ok()
+        .map(|list| {
+            list.into_iter()
+                .filter_map(|lang| lang.LanguageTag().ok().map(|t| t.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Reads the text in `image`, whose top-left pixel is `origin` on the desktop.
 /// Uses user profile languages first, then falls back to other installed recognizer languages
 /// when unavailable or when the primary pass yields empty/sparse text (e.g. non-Latin UI).

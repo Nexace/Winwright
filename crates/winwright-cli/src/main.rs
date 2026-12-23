@@ -1308,7 +1308,15 @@ async fn run(cli: Cli, raw_args: Vec<String>) -> Result<ExitCode, WinwrightError
             );
             return Ok(ExitCode::SUCCESS);
         }
-        Command::Doctor => return doctor::run(config).await.map(|()| ExitCode::SUCCESS),
+        Command::Doctor => {
+            let report = doctor::run(config).await;
+            if json {
+                println!("{}", report.render_json());
+            } else {
+                print!("{}", report.render_table());
+            }
+            return Ok(report.exit_code());
+        }
         Command::Setup(s) => {
             return setup::run(s.dry_run, s.remove).map(|()| ExitCode::SUCCESS);
         }

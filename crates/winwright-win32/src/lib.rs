@@ -8,8 +8,55 @@ pub mod shared;
 mod windows_enum;
 
 pub use control::current_integrity;
-pub use dpi::enable_per_monitor_dpi_awareness;
+pub use dpi::{current_dpi_awareness, enable_per_monitor_dpi_awareness};
 pub use process::is_process_alive;
+
+/// Product name for a Windows version triple: Windows 11 reports major 10 with build >= 22000.
+pub fn os_name(major: u32, build: u32) -> &'static str {
+    match (major, build) {
+        (10, b) if b >= 22000 => "Windows 11",
+        (10, _) => "Windows 10",
+        (6, 3) => "Windows 8.1",
+        (6, 2) => "Windows 8",
+        (6, 1) => "Windows 7",
+        _ => "Windows",
+    }
+}
+
+/// Real Windows version `(major, minor, build)` via `ntdll!RtlGetVersion`, unaffected by
+/// manifest shims. Returns `None` if the query fails.
+pub fn os_version() -> Option<(u32, u32, u32)> {
+    #[repr(C)]
+    struct OsVersionInfoW {
+        dw_os_version_info_size: u32,
+        dw_major_version: u32,
+        dw_minor_version: u32,
+        dw_build_number: u32,
+        dw_platform_id: u32,
+        sz_csd_version: [u16; 128],
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetVersion(lp_version_information: *mut OsVersionInfoW) -> i32;
+    }
+
+    let mut info = OsVersionInfoW {
+        dw_os_version_info_size: size_of::<OsVersionInfoW>() as u32,
+        dw_major_version: 0,
+        dw_minor_version: 0,
+        dw_build_number: 0,
+        dw_platform_id: 0,
+        sz_csd_version: [0; 128],
+    };
+    // SAFETY: `info` is a valid zero-initialized `OSVERSIONINFOW` with its size field set.
+    let status = unsafe { RtlGetVersion(&mut info) };
+    (status == 0).then_some((
+        info.dw_major_version,
+        info.dw_minor_version,
+        info.dw_build_number,
+    ))
+}
 
 /// Generates `len` cryptographically random bytes encoded as lowercase hex using the OS CSPRNG.
 pub fn random_token_hex(bytes: usize) -> Result<String, winwright_contracts::WinwrightError> {
