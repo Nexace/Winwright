@@ -16,7 +16,7 @@ use crate::monitors::{self, Monitor, PhysicalDpiScope};
 use crate::raster::{
     Bgra, LocalRect, blit, force_opaque, plan_region, region_size, top_left, union,
 };
-use crate::wgc::{Items, Source, Wgc};
+use crate::wgc::{Items, Source, WarmSession, Wgc, is_device_lost_err};
 use crate::wic::Wic;
 use crate::window;
 
@@ -229,7 +229,8 @@ impl Worker {
         Ok((image, top_left(&bounds)))
     }
 
-    /// Grabs `source` with a kept capture item when one fits, else a new one (kept after).
+    /// Grabs `source` with a warm WGC session when one fits, else opens a new one (kept warm).
+    /// On DXGI device loss, invalidates all warm sessions, recreates the D3D11 device, and retries once.
     fn grab(
         &mut self,
         source: Source,
@@ -237,20 +238,68 @@ impl Worker {
         crop: Option<LocalRect>,
         deadline: &Deadline,
     ) -> WinwrightResult<Bgra> {
-        if let Some(item) = self.items.take(source, bounds) {
-            match self.wgc.grab(&item, crop, deadline) {
+        for attempt in 0..2 {
+            if self.wgc.device_lost() {
+                self.reset_device()?;
+            }
+            if let Some(mut warm) = self.items.take(source, bounds) {
+                match self.wgc.grab_from(&mut warm.capture, crop, true, deadline) {
+                    Ok(image) => {
+                        self.items.put(source, bounds, warm);
+                        return Ok(image);
+                    }
+                    Err(WinwrightError::Cancelled) => return Err(WinwrightError::Cancelled),
+                    Err(e) if is_device_lost_err(&e) && attempt == 0 => {
+                        tracing::warn!(%e, "D3D11 device lost; recreating capture device");
+                        drop(warm);
+                        self.reset_device()?;
+                        continue;
+                    }
+                    Err(e) => {
+                        tracing::debug!(%e, "warm capture session failed; opening a new one");
+                        drop(warm);
+                    }
+                }
+            }
+            let item = match source.item(&self.wgc) {
+                Ok(i) => i,
+                Err(e) if is_device_lost_err(&e) && attempt == 0 => {
+                    self.reset_device()?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let mut capture = match self.wgc.open_session(&item) {
+                Ok(c) => c,
+                Err(e) if is_device_lost_err(&e) && attempt == 0 => {
+                    self.reset_device()?;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            match self.wgc.grab_from(&mut capture, crop, false, deadline) {
                 Ok(image) => {
-                    self.items.put(source, bounds, item);
+                    self.items
+                        .put(source, bounds, WarmSession { item, capture });
                     return Ok(image);
                 }
-                Err(WinwrightError::Cancelled) => return Err(WinwrightError::Cancelled),
-                Err(e) => tracing::debug!(%e, "kept capture item failed; making a new one"),
+                Err(e) if is_device_lost_err(&e) && attempt == 0 => {
+                    tracing::warn!(%e, "D3D11 device lost during grab; recreating capture device");
+                    drop(capture);
+                    self.reset_device()?;
+                }
+                Err(e) => return Err(e),
             }
         }
-        let item = source.item(&self.wgc)?;
-        let image = self.wgc.grab(&item, crop, deadline)?;
-        self.items.put(source, bounds, item);
-        Ok(image)
+        Err(WinwrightError::CaptureFailed {
+            reason: "capture device remained unavailable after reset".into(),
+        })
+    }
+
+    fn reset_device(&mut self) -> WinwrightResult<()> {
+        self.items.clear();
+        self.wgc = Wgc::new()?;
+        Ok(())
     }
 
     fn monitor(

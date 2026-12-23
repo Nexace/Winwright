@@ -365,6 +365,10 @@ impl UiAutomationBackend for Fake {
             .map(|rx| EventSubscription::new(rx, || {}))
     }
 
+    fn event_generation(&self) -> Option<u64> {
+        self.s().events.as_ref().map(|rx| *rx.borrow())
+    }
+
     fn capture_tree<'a>(
         &'a self,
         request: UiTreeRequest,
@@ -3274,4 +3278,50 @@ fn engine_with(fake: &Arc<Fake>, taint: std::path::PathBuf, memory: Arc<FakeMemo
         .with_confirmer(confirmer(false))
         .with_taint_file(taint)
         .with_memory(memory)
+}
+
+#[tokio::test]
+async fn snapshot_diff_skips_rewalk_when_event_generation_unchanged() {
+    let fake = Fake::new();
+    let (tx, rx) = tokio::sync::watch::channel(0u64);
+    fake.s().events = Some(rx);
+    let eng = engine(&fake);
+    let session = eng.session(&sid(), "test").unwrap();
+
+    let first = eng
+        .snapshot(&session, SnapshotRequest::default())
+        .await
+        .unwrap();
+    assert!(first.diff.is_none());
+    let walks_after_first = fake.s().captured_roots.len();
+    assert_eq!(walks_after_first, 1);
+
+    let diff_req = SnapshotRequest {
+        diff: true,
+        ..SnapshotRequest::default()
+    };
+    let unchanged = eng.snapshot(&session, diff_req.clone()).await.unwrap();
+    assert_eq!(
+        fake.s().captured_roots.len(),
+        walks_after_first,
+        "no re-walk when event gen unchanged"
+    );
+    assert!(unchanged.diff.as_deref().unwrap().contains("(no changes)"));
+    assert_eq!(
+        unchanged.active_window.as_ref().unwrap().reference,
+        first.active_window.as_ref().unwrap().reference
+    );
+
+    // Event bump forces a re-walk and reports the change.
+    tx.send_modify(|n| *n += 1);
+    fake.s().els.get_mut(&1).unwrap().name = "Changed Title".into();
+    let changed = eng.snapshot(&session, diff_req.clone()).await.unwrap();
+    assert_eq!(fake.s().captured_roots.len(), walks_after_first + 1);
+    assert!(changed.diff.as_deref().unwrap().contains("Changed Title"));
+
+    // Missing event subscription always falls back to a re-walk (never stale).
+    fake.s().events = None;
+    let fallback = eng.snapshot(&session, diff_req).await.unwrap();
+    assert_eq!(fake.s().captured_roots.len(), walks_after_first + 2);
+    assert!(fallback.diff.as_deref().unwrap().contains("(no changes)"));
 }

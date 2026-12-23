@@ -801,6 +801,31 @@ mod tests {
     }
 
     #[test]
+    fn mixed_dpi_sizes_scale_while_negative_origin_positions_stay_physical() {
+        let monitor = PhysicalRect::new(-3840, -540, 0, 1620);
+        let work = PhysicalRect::new(-3840, -540, 0, 1560);
+        let target = PhysicalRect::new(-2000, 400, -1800, 460);
+        for (dpi, expected_border) in [(120, 4), (144, 5), (192, 6)] {
+            let mut i = input(target, OverlayStyle::Highlight);
+            i.monitor = monitor;
+            i.work = work;
+            i.metrics = Metrics::for_dpi(dpi);
+            assert_eq!(i.metrics.border, expected_border, "dpi {dpi}");
+            let layout = compute_layout(&i).unwrap();
+            assert_eq!(on_screen(&layout, layout.highlight.unwrap()), target);
+            assert_eq!(
+                layout.window,
+                PhysicalRect::new(
+                    target.left - expected_border,
+                    target.top - expected_border,
+                    target.right + expected_border,
+                    target.bottom + expected_border
+                )
+            );
+        }
+    }
+
+    #[test]
     fn pointer_tips_the_center_and_its_bubble_follows_the_room() {
         let m = m100();
         let target = PhysicalRect::new(500, 400, 600, 440);

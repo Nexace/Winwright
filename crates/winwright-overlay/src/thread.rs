@@ -89,6 +89,10 @@ pub enum Command {
     UnwatchPointer {
         id: u64,
     },
+    SetKillSwitch {
+        callback: Option<crate::pointer::KillCallback>,
+        reply: SyncSender<WinwrightResult<()>>,
+    },
     Shutdown,
 }
 
@@ -478,6 +482,9 @@ impl UiState {
                 let _ = reply.send(crate::pointer::watch(self.hinstance, id, watcher));
             }
             Command::UnwatchPointer { id } => crate::pointer::unwatch(id),
+            Command::SetKillSwitch { callback, reply } => {
+                let _ = reply.send(crate::pointer::set_kill_switch(self.hinstance, callback));
+            }
             Command::Shutdown => {}
         }
     }

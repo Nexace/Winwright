@@ -480,6 +480,20 @@ impl HotkeyHost {
             })
     }
 
+    /// Enables or disables the opt-in rapid mouse-jerk emergency-stop gesture on the existing
+    /// low-level mouse hook.
+    pub fn set_mouse_jerk_stop(
+        &self,
+        callback: Option<Box<dyn Fn() + Send + Sync>>,
+    ) -> WinwrightResult<()> {
+        let cb: Option<pointer::KillCallback> = callback.map(Arc::from);
+        self.ui
+            .request("mouse jerk kill switch", |reply| Command::SetKillSwitch {
+                callback: cb,
+                reply,
+            })?
+    }
+
     /// Destroys every overlay and hotkey and stops the shared thread (also done on drop).
     pub fn shutdown(&self) {
         self.ui.shutdown();

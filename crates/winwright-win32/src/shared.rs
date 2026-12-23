@@ -10,7 +10,7 @@ use windows::Win32::System::Memory::{
     PAGE_READWRITE, UnmapViewOfFile,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, ReleaseMutex, ResetEvent, SetEvent, WaitForSingleObject,
+    CreateEventW, CreateMutexW, INFINITE, ReleaseMutex, ResetEvent, SetEvent, WaitForSingleObject,
 };
 use windows::core::{PCWSTR, w};
 use winwright_contracts::{WinwrightError, WinwrightResult};
@@ -94,6 +94,82 @@ impl Drop for LeaderLock {
         unsafe {
             let _ = ReleaseMutex(self.0);
             let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Held by the one `winwright serve` daemon in this sign-in session. Deliberately separate from
+/// [`LeaderLock`]: the daemon must never keep MCP processes from leading (tray icon and
+/// Ctrl+Alt+Esc belong to the leader). A named mutex belongs to the thread that took it, so a
+/// holder thread owns it for the daemon's lifetime and releases it when dropped from any
+/// async worker thread, or when the process exits.
+pub struct ServeLock {
+    release: HANDLE,
+    holder: Option<std::thread::JoinHandle<()>>,
+}
+
+// SAFETY: an event handle may be signalled from any thread.
+unsafe impl Send for ServeLock {}
+
+impl ServeLock {
+    /// `None` when another `winwright serve` already holds it.
+    pub fn try_acquire() -> Option<Self> {
+        // SAFETY: a named manual-reset event, created unsignalled or opened if it exists.
+        let release = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok()?;
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let raw = release.0 as usize;
+        let holder = std::thread::Builder::new()
+            .name("winwright-serve-lock".into())
+            .spawn(move || {
+                let release = HANDLE(raw as *mut _);
+                // SAFETY: a named mutex, opened if it exists.
+                let Ok(mutex) =
+                    (unsafe { CreateMutexW(None, false, w!("Local\\Winwright.Serve")) })
+                else {
+                    let _ = ready_tx.send(false);
+                    return;
+                };
+                // SAFETY: a zero timeout only tries; an abandoned mutex (its owner died) is ours.
+                let wait = unsafe { WaitForSingleObject(mutex, 0) };
+                let owned = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
+                let _ = ready_tx.send(owned);
+                if owned {
+                    // SAFETY: waits until the owner drops the lock; this thread owns the mutex.
+                    unsafe {
+                        let _ = WaitForSingleObject(release, INFINITE);
+                        let _ = ReleaseMutex(mutex);
+                    }
+                }
+                // SAFETY: our handle, closed once.
+                unsafe {
+                    let _ = CloseHandle(mutex);
+                }
+            })
+            .ok();
+        if holder.is_some() && ready_rx.recv() == Ok(true) {
+            Some(Self { release, holder })
+        } else {
+            // SAFETY: our handle, closed once.
+            unsafe {
+                let _ = CloseHandle(release);
+            }
+            None
+        }
+    }
+}
+
+impl Drop for ServeLock {
+    fn drop(&mut self) {
+        // SAFETY: signals the holder thread, which releases the mutex on its own thread.
+        unsafe {
+            let _ = SetEvent(self.release);
+        }
+        if let Some(holder) = self.holder.take() {
+            let _ = holder.join();
+        }
+        // SAFETY: our handle, closed once after the holder finished.
+        unsafe {
+            let _ = CloseHandle(self.release);
         }
     }
 }

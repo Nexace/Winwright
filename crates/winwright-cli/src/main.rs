@@ -1,9 +1,12 @@
 mod args;
+mod daemon;
 mod doctor;
 mod setup;
 mod tray_menu;
 mod update;
 
+use std::fmt::Write as _;
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -33,11 +36,44 @@ fn init_logging() {
         .init();
 }
 
-fn print_json<T: serde::Serialize>(value: &T) {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(value).expect("DTOs serialize")
-    );
+/// Captured output of one CLI command, shared identically between local execution and `winwright serve`.
+struct CmdOutput {
+    stdout: String,
+    stderr: String,
+}
+
+impl CmdOutput {
+    fn new() -> Self {
+        Self {
+            stdout: String::new(),
+            stderr: String::new(),
+        }
+    }
+
+    fn push_json<T: serde::Serialize>(&mut self, value: &T) {
+        let _ = writeln!(
+            self.stdout,
+            "{}",
+            serde_json::to_string_pretty(value).expect("DTOs serialize")
+        );
+    }
+}
+
+fn format_error(err: &WinwrightError, json: bool) -> (String, String) {
+    if json {
+        let line = serde_json::to_string(&err.payload()).expect("payload serializes");
+        (format!("{line}\n"), String::new())
+    } else {
+        let mut stderr = String::new();
+        let _ = writeln!(stderr, "error [{}]: {err}", err.code().as_str());
+        if let Some(hint) = err.hint() {
+            let _ = writeln!(stderr, "hint: {hint}");
+        }
+        for m in err.payload().matches {
+            let _ = writeln!(stderr, "  candidate: {m}");
+        }
+        (String::new(), stderr)
+    }
 }
 
 /// Optional backends, started only for the commands that need them.
@@ -112,7 +148,7 @@ fn build_engine(config: Config, extras: Extras) -> Result<Engine, WinwrightError
     Ok(engine)
 }
 
-fn print_windows(windows: &[WindowInfo]) {
+fn write_windows(out: &mut CmdOutput, windows: &[WindowInfo]) {
     for w in windows {
         let mut flags = String::new();
         if w.minimized {
@@ -121,7 +157,8 @@ fn print_windows(windows: &[WindowInfo]) {
         if w.topmost {
             flags.push_str(" (topmost)");
         }
-        println!(
+        let _ = writeln!(
+            out.stdout,
             "{} {:#010x} {:>6} {:<24} {:?}{flags}",
             if w.foreground { '*' } else { ' ' },
             w.hwnd,
@@ -132,7 +169,12 @@ fn print_windows(windows: &[WindowInfo]) {
     }
 }
 
-fn print_ocr(text: &winwright_contracts::capture::ScreenText, find: Option<&str>, json: bool) {
+fn write_ocr(
+    out: &mut CmdOutput,
+    text: &winwright_contracts::capture::ScreenText,
+    find: Option<&str>,
+    json: bool,
+) {
     let rect = |r: &winwright_contracts::geometry::PhysicalRect| {
         serde_json::json!([r.left, r.top, r.width(), r.height()])
     };
@@ -177,17 +219,17 @@ fn print_ocr(text: &winwright_contracts::capture::ScreenText, find: Option<&str>
                 })
             }
         };
-        print_json(&value);
+        out.push_json(&value);
         return;
     }
     match needle {
         None => {
             if text.lines.is_empty() {
-                eprintln!("no text found");
+                let _ = writeln!(out.stderr, "no text found");
                 return;
             }
             for line in &text.lines {
-                println!("{}", line.text);
+                let _ = writeln!(out.stdout, "{}", line.text);
             }
         }
         Some(q) => {
@@ -200,28 +242,28 @@ fn print_ocr(text: &winwright_contracts::capture::ScreenText, find: Option<&str>
                     .collect();
                 if words.is_empty() && line.text.to_lowercase().contains(&q) {
                     let c = line.bounds.center();
-                    println!("{},{}  {}", c.x, c.y, line.text);
+                    let _ = writeln!(out.stdout, "{},{}  {}", c.x, c.y, line.text);
                     found += 1;
                 }
                 for w in words {
                     let c = w.bounds.center();
-                    println!("{},{}  {}", c.x, c.y, w.text);
+                    let _ = writeln!(out.stdout, "{},{}  {}", c.x, c.y, w.text);
                     found += 1;
                 }
             }
             if found == 0 {
-                eprintln!("no matches");
+                let _ = writeln!(out.stderr, "no matches");
             }
         }
     }
 }
 
-fn print_details(d: &ElementDetails) {
+fn write_details(out: &mut CmdOutput, d: &ElementDetails) {
     let e = &d.element;
-    println!("{}  [{}]", d.element.path, e.reference);
-    let row = |k: &str, v: String| {
+    let _ = writeln!(out.stdout, "{}  [{}]", d.element.path, e.reference);
+    let mut row = |k: &str, v: String| {
         if !v.is_empty() {
-            println!("  {k:<18} {v}");
+            let _ = writeln!(out.stdout, "  {k:<18} {v}");
         }
     };
     row("Role", format!("{:?} ({})", e.role, d.control_type_id));
@@ -249,7 +291,7 @@ fn print_details(d: &ElementDetails) {
     row("HelpText", d.help_text.clone());
 }
 
-fn print_found(found: &FindResult) {
+fn write_found(out: &mut CmdOutput, found: &FindResult) {
     for m in &found.matches {
         let mut line = format!("{:<5} {}", m.reference, m.path);
         if !m.automation_id.is_empty() {
@@ -258,20 +300,24 @@ fn print_found(found: &FindResult) {
         if !m.enabled {
             line.push_str("  disabled");
         }
-        println!("{line}");
+        let _ = writeln!(out.stdout, "{line}");
     }
     if found.count as usize > found.matches.len() {
-        println!("... {} more", found.count as usize - found.matches.len());
+        let _ = writeln!(
+            out.stdout,
+            "... {} more",
+            found.count as usize - found.matches.len()
+        );
     }
     if found.count == 0 {
-        eprintln!("no matches");
+        let _ = writeln!(out.stderr, "no matches");
     }
     for w in &found.warnings {
-        eprintln!("warning: {w}");
+        let _ = writeln!(out.stderr, "warning: {w}");
     }
 }
 
-fn print_action(r: &ActionResult) {
+fn write_action(out: &mut CmdOutput, r: &ActionResult) {
     let mut line = format!(
         "{} {:?} {}",
         if r.verified { "ok" } else { "done" },
@@ -286,21 +332,21 @@ fn print_action(r: &ActionResult) {
         if r.verified { "verified" } else { "unverified" },
         r.duration_ms
     ));
-    println!("{line}");
+    let _ = writeln!(out.stdout, "{line}");
     if let Some(after) = &r.after {
-        println!("  after: {after}");
+        let _ = writeln!(out.stdout, "  after: {after}");
     }
     for w in &r.opened_windows {
-        println!("  opened: {w}");
+        let _ = writeln!(out.stdout, "  opened: {w}");
     }
     for w in &r.closed_windows {
-        println!("  closed: {w}");
+        let _ = writeln!(out.stdout, "  closed: {w}");
     }
     if let Some(text) = &r.text {
-        println!("{text}");
+        let _ = writeln!(out.stdout, "{text}");
     }
     for w in &r.warnings {
-        eprintln!("warning: {w}");
+        let _ = writeln!(out.stderr, "warning: {w}");
     }
 }
 
@@ -462,9 +508,10 @@ fn coordinate(
         }
         std::thread::sleep(STOP_POLL);
     }
-    // Hand over cleanly: icon and hotkey go before the lock, so the next leader can take both.
+    // Hand over cleanly: icon, kill switch, and hotkey go before the lock, so the next leader can take all.
     if let Some((lock, hotkey)) = lead_state {
         tray.remove();
+        let _ = hotkeys.set_mouse_jerk_stop(None);
         let _ = hotkeys.unregister(hotkey);
         leader.store(false, Ordering::SeqCst);
         drop(lock);
@@ -497,6 +544,20 @@ fn lead(
             return None;
         }
     };
+    let mouse_jerk_stop = engine
+        .upgrade()
+        .is_some_and(|e| e.config().security.mouse_jerk_stop);
+    if mouse_jerk_stop {
+        let (weak, signal) = (engine.clone(), Arc::clone(stop));
+        if let Err(err) = hotkeys.set_mouse_jerk_stop(Some(Box::new(move || {
+            signal.stop();
+            if let Some(engine) = weak.upgrade() {
+                engine.emergency_stop();
+            }
+        }))) {
+            tracing::warn!(%err, "mouse-jerk kill switch unavailable");
+        }
+    }
     tracing::info!(
         "leading: the tray icon and emergency stop ({}) for every Winwright process",
         winwright_overlay::EMERGENCY_STOP_DEFAULT
@@ -700,28 +761,524 @@ fn open_recent_activity() -> bool {
     true
 }
 
-/// One-shot CLI commands use a transient session; refs do not outlive the process until
-/// `winwright serve` provides a persistent per-user engine.
-fn cli_session() -> SessionId {
-    SessionId::parse("cli").expect("valid id")
+/// Persistent per-user daemon (`winwright serve`): keeps a warm `Engine` alive under
+/// `ServeLock`, accepts authenticated loopback CLI commands, and cleans up all `process_session`
+/// children and `daemon.json` on exit.
+async fn serve_daemon(config: Config, idle_minutes: u64) -> Result<(), WinwrightError> {
+    let _serve_lock = winwright_win32::shared::ServeLock::try_acquire().ok_or_else(|| {
+        WinwrightError::ActionBlocked {
+            reason: "another `winwright serve` daemon is already running in this session".into(),
+        }
+    })?;
+    let path =
+        daemon::info_path().ok_or_else(|| WinwrightError::invalid("LOCALAPPDATA is not set"))?;
+    let token = winwright_win32::random_token_hex(32)?;
+    let (listener, info, _info_guard) = daemon::bind_listener(&path, token.clone())?;
+
+    let overlays = config.overlay.enabled;
+    let uia = winwright_uia::UiaBackend::start()?;
+    let mut engine = with_safety(
+        Engine::new(
+            config,
+            Arc::new(winwright_win32::Win32Windows),
+            Arc::new(uia),
+        )
+        .with_input(Arc::new(winwright_input::SendInputBackend::new()))
+        .with_capture(Arc::new(winwright_capture::WgcCapture::lazy()))
+        .with_processes(Arc::new(winwright_shell::SystemProcesses::new()))
+        .with_files(Arc::new(winwright_files::LocalFiles::new())),
+    );
+    if overlays {
+        engine = engine.with_overlay(Arc::new(winwright_overlay::NativeOverlay::start()?));
+    }
+    let engine = Arc::new(engine);
+    let stop = winwright_win32::shared::StopSignal::open()?;
+    let idle =
+        (idle_minutes > 0).then(|| std::time::Duration::from_secs(idle_minutes.saturating_mul(60)));
+    let (tx, rx) = tokio::sync::mpsc::channel(16);
+    daemon::spawn_accept_loop(listener, token, tx);
+    eprintln!(
+        "winwright serve listening on 127.0.0.1:{} (pid {}, idle {}m)",
+        info.port, info.pid, idle_minutes
+    );
+    let engine_sessions = Arc::clone(&engine);
+    let engine_cleanup = Arc::clone(&engine);
+    daemon::serve_loop(
+        rx,
+        idle,
+        move || {
+            engine_sessions
+                .session_list()
+                .is_ok_and(|list| list.iter().any(|s| s.running))
+        },
+        move |req| {
+            let engine = Arc::clone(&engine);
+            let stopped = stop.is_stopped();
+            async move {
+                if stopped {
+                    engine.emergency_stop();
+                }
+                let parsed = match Cli::try_parse_from(&req.args) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return daemon::DaemonResponse {
+                            stdout: String::new(),
+                            stderr: format!("{e}"),
+                            exit_code: 2,
+                        };
+                    }
+                };
+                let Some(cmd) = parsed.command else {
+                    return daemon::DaemonResponse {
+                        stdout: String::new(),
+                        stderr: "error [INVALID_REQUEST]: missing command\n".into(),
+                        exit_code: 1,
+                    };
+                };
+                if !daemon::is_forwardable(&cmd) {
+                    return daemon::DaemonResponse {
+                        stdout: String::new(),
+                        stderr:
+                            "error [ACTION_BLOCKED]: command cannot be run via winwright serve\n"
+                                .into(),
+                        exit_code: 1,
+                    };
+                }
+                let Some(session_id) = SessionId::parse(&req.session) else {
+                    let (stdout, stderr) = format_error(
+                        &WinwrightError::invalid(format!("invalid session name {:?}", req.session)),
+                        req.json,
+                    );
+                    return daemon::DaemonResponse {
+                        stdout,
+                        stderr,
+                        exit_code: 1,
+                    };
+                };
+                match execute_command(&engine, &session_id, cmd, req.json, req.cwd.as_deref()).await
+                {
+                    Ok(out) => daemon::DaemonResponse {
+                        stdout: out.stdout,
+                        stderr: out.stderr,
+                        exit_code: 0,
+                    },
+                    Err(err) => {
+                        let (stdout, stderr) = format_error(&err, req.json);
+                        daemon::DaemonResponse {
+                            stdout,
+                            stderr,
+                            exit_code: 1,
+                        }
+                    }
+                }
+            }
+        },
+    )
+    .await;
+    // `_info_guard` removes `daemon.json` when dropped; stop any lingering process sessions too.
+    engine_cleanup.stop_all_sessions();
+    Ok(())
 }
 
-async fn act(engine: &Engine, action: DesktopAction, json: bool) -> Result<(), WinwrightError> {
-    let session = engine.session(&cli_session(), "cli")?;
+async fn act(
+    engine: &Engine,
+    session_id: &SessionId,
+    action: DesktopAction,
+    json: bool,
+    out: &mut CmdOutput,
+) -> Result<(), WinwrightError> {
+    let session = engine.session(session_id, "cli")?;
     let result = engine.execute(&session, action).await?;
     if json {
-        print_json(&result);
+        out.push_json(&result);
     } else {
-        print_action(&result);
+        write_action(out, &result);
     }
     Ok(())
 }
 
-async fn run(cli: Cli) -> Result<(), WinwrightError> {
+async fn execute_command(
+    engine: &Engine,
+    session_id: &SessionId,
+    command: Command,
+    json: bool,
+    cwd: Option<&Path>,
+) -> Result<CmdOutput, WinwrightError> {
+    let mut out = CmdOutput::new();
+    let max_nodes = engine.config().automation.max_snapshot_nodes;
+    let overlays = engine.config().overlay.enabled;
+    match command {
+        Command::Version
+        | Command::Config
+        | Command::Mcp(_)
+        | Command::Serve(_)
+        | Command::Audit(_)
+        | Command::Doctor
+        | Command::Setup(_)
+        | Command::Inspector => unreachable!("handled outside execute_command"),
+        Command::Windows => {
+            let windows = engine.list_windows()?;
+            if json {
+                out.push_json(&windows);
+            } else {
+                write_windows(&mut out, &windows);
+            }
+        }
+        Command::Snapshot(a) => {
+            let request = SnapshotRequest {
+                target: a.scope.target(),
+                interactive_only: !a.all,
+                include_text: !a.no_text,
+                include_bounds: a.bounds,
+                include_patterns: a.patterns,
+                max_depth: a.max_depth,
+                max_nodes: a.max_nodes.unwrap_or(max_nodes),
+                include_offscreen: a.offscreen,
+                max_list_items: a.max_list_items,
+                raw_debug: a.raw,
+                structured: a.structured,
+                diff: a.diff,
+            };
+            let session = engine.session(session_id, "cli")?;
+            let snapshot = engine.snapshot(&session, request).await?;
+            if json {
+                out.push_json(&snapshot);
+            } else {
+                out.stdout.push_str(&snapshot.tree);
+                if let Some(diff) = &snapshot.diff {
+                    out.stdout.push_str(diff);
+                }
+                for w in &snapshot.warnings {
+                    let _ = writeln!(out.stderr, "warning: {w}");
+                }
+            }
+        }
+        Command::Inspect(a) => {
+            let request = match (a.focused, a.at) {
+                (true, _) => InspectRequest::Focused,
+                (_, Some(p)) => InspectRequest::Point(p),
+                _ => InspectRequest::UnderCursor,
+            };
+            let session = engine.session(session_id, "cli")?;
+            let details = engine.inspect(&session, request).await?;
+            if json {
+                out.push_json(&details);
+            } else {
+                write_details(&mut out, &details);
+            }
+        }
+        Command::Find(a) => {
+            let session = engine.session(session_id, "cli")?;
+            let found = engine.find(&session, a.request()).await?;
+            if json {
+                out.push_json(&found);
+            } else {
+                write_found(&mut out, &found);
+            }
+        }
+        Command::Click(a) => {
+            let button = if a.right {
+                MouseButton::Right
+            } else if a.middle {
+                MouseButton::Middle
+            } else {
+                MouseButton::Left
+            };
+            let action = DesktopAction::Click {
+                target: a.target.target()?,
+                button,
+                click_count: if a.double { 2 } else { 1 },
+                force_physical: a.physical,
+            };
+            act(engine, session_id, action, json, &mut out).await?;
+        }
+        Command::Fill(a) => {
+            let action = DesktopAction::Fill {
+                target: a.target.target()?,
+                text: a.value,
+                clear: !a.append,
+            };
+            act(engine, session_id, action, json, &mut out).await?;
+        }
+        Command::Type(a) => {
+            let action = DesktopAction::TypeText {
+                target: a.target.optional_target()?,
+                text: a.value,
+            };
+            act(engine, session_id, action, json, &mut out).await?;
+        }
+        Command::Focus(t) => {
+            act(
+                engine,
+                session_id,
+                DesktopAction::Focus {
+                    target: t.target()?,
+                },
+                json,
+                &mut out,
+            )
+            .await?
+        }
+        Command::Check(t) => {
+            act(
+                engine,
+                session_id,
+                DesktopAction::Check {
+                    target: t.target()?,
+                },
+                json,
+                &mut out,
+            )
+            .await?
+        }
+        Command::Uncheck(t) => {
+            act(
+                engine,
+                session_id,
+                DesktopAction::Uncheck {
+                    target: t.target()?,
+                },
+                json,
+                &mut out,
+            )
+            .await?
+        }
+        Command::Toggle(t) => {
+            act(
+                engine,
+                session_id,
+                DesktopAction::Toggle {
+                    target: t.target()?,
+                },
+                json,
+                &mut out,
+            )
+            .await?
+        }
+        Command::Expand(t) => {
+            act(
+                engine,
+                session_id,
+                DesktopAction::Expand {
+                    target: t.target()?,
+                },
+                json,
+                &mut out,
+            )
+            .await?
+        }
+        Command::Collapse(t) => {
+            act(
+                engine,
+                session_id,
+                DesktopAction::Collapse {
+                    target: t.target()?,
+                },
+                json,
+                &mut out,
+            )
+            .await?
+        }
+        Command::Select(a) => {
+            let action = DesktopAction::Select {
+                target: a.target.target()?,
+                option: a.option,
+            };
+            act(engine, session_id, action, json, &mut out).await?;
+        }
+        Command::Scroll(a) => {
+            let action = DesktopAction::Scroll {
+                target: a.target.target()?,
+                direction: a.direction.into(),
+                amount: a.amount,
+            };
+            act(engine, session_id, action, json, &mut out).await?;
+        }
+        Command::Press(a) => {
+            let action = DesktopAction::Press {
+                target: a.target.optional_target()?,
+                keys: parse_chord(&a.keys).map_err(WinwrightError::invalid)?,
+            };
+            act(engine, session_id, action, json, &mut out).await?;
+        }
+        Command::Read(a) => {
+            let action = DesktopAction::ReadText {
+                target: a.target.target()?,
+                max_chars: a.max_chars,
+            };
+            act(engine, session_id, action, json, &mut out).await?;
+        }
+        Command::Hover(a) => {
+            act(engine, session_id, a.action()?, json, &mut out).await?;
+        }
+        Command::Drag(a) => {
+            act(engine, session_id, a.action()?, json, &mut out).await?;
+        }
+        Command::Mouse(a) => {
+            act(engine, session_id, a.action()?, json, &mut out).await?;
+        }
+        Command::Window(a) => {
+            let session = engine.session(session_id, "cli")?;
+            let result = engine.window_action(&session, a.action()?).await?;
+            if json {
+                out.push_json(&result);
+            } else {
+                write_action(&mut out, &result);
+            }
+        }
+        Command::Wait(a) => {
+            let session = engine.session(session_id, "cli")?;
+            let result = engine.wait_for(&session, a.request()?).await?;
+            if json {
+                out.push_json(&result);
+            } else {
+                let what = result
+                    .element
+                    .as_ref()
+                    .map(|e| format!(" {:?} {:?} [{}]", e.role, e.name, e.reference))
+                    .or_else(|| {
+                        result
+                            .window
+                            .as_ref()
+                            .map(|w| format!(" window {:?}", w.title))
+                    })
+                    .unwrap_or_default();
+                let _ = writeln!(
+                    out.stdout,
+                    "ok {:?}{what} after {} ms ({} checks, {} events)",
+                    result.state, result.elapsed_ms, result.checks, result.events
+                );
+            }
+        }
+        Command::Screenshot(a) => {
+            let session = engine.session(session_id, "cli")?;
+            let image = engine.screenshot(&session, a.request()?).await?;
+            let out_path = if a.out.is_relative()
+                && let Some(dir) = cwd
+            {
+                dir.join(&a.out)
+            } else {
+                a.out.clone()
+            };
+            std::fs::write(&out_path, &image.bytes).map_err(|e| {
+                WinwrightError::invalid(format!("cannot write {}: {e}", out_path.display()))
+            })?;
+            let info = serde_json::json!({
+                "path": out_path.display().to_string(),
+                "width": image.width,
+                "height": image.height,
+                "origin": [image.origin.x, image.origin.y],
+                "dpi": image.dpi,
+                "bytes": image.bytes.len(),
+            });
+            if json {
+                out.push_json(&info);
+            } else {
+                let _ = writeln!(
+                    out.stdout,
+                    "saved {} ({}x{} at {},{}; {} dpi)",
+                    out_path.display(),
+                    image.width,
+                    image.height,
+                    image.origin.x,
+                    image.origin.y,
+                    image.dpi
+                );
+            }
+        }
+        Command::Ocr(a) => {
+            let session = engine.session(session_id, "cli")?;
+            let text = engine.screen_text(&session, a.target()?).await?;
+            write_ocr(&mut out, &text, a.find.as_deref(), json);
+        }
+        Command::Highlight(a) => {
+            use winwright_contracts::overlay::{HighlightRequest, OverlayStyle};
+            if !overlays {
+                return Err(overlays_disabled());
+            }
+            let session = engine.session(session_id, "cli")?;
+            let result = engine
+                .highlight(
+                    &session,
+                    HighlightRequest {
+                        target: a.target.target()?,
+                        style: match a.style {
+                            args::OverlayStyleArg::Highlight => OverlayStyle::Highlight,
+                            args::OverlayStyleArg::Arrow => OverlayStyle::Arrow,
+                            args::OverlayStyleArg::ClickMarker => OverlayStyle::ClickMarker,
+                        },
+                        label: a.caption,
+                        step: None,
+                        color: None,
+                        duration_ms: Some(a.duration_ms.max(1)),
+                    },
+                )
+                .await?;
+            if json {
+                out.push_json(&result);
+            } else {
+                let _ = writeln!(
+                    out.stdout,
+                    "highlighting {} [{}]",
+                    result.target, result.reference
+                );
+            }
+            // Overlays live on this process's UI thread: stay alive while one is shown.
+            tokio::time::sleep(std::time::Duration::from_millis(a.duration_ms)).await;
+            engine.clear_overlays(None)?;
+        }
+        Command::Launch(a) => {
+            let session = engine.session(session_id, "cli")?;
+            let result = engine
+                .launch_app(
+                    &session,
+                    winwright_contracts::system::LaunchRequest {
+                        app: a.app,
+                        args: a.args,
+                        working_dir: None,
+                    },
+                )
+                .await?;
+            if json {
+                out.push_json(&result);
+            } else {
+                match result.process_id {
+                    Some(pid) => {
+                        let _ = writeln!(out.stdout, "launched ({}) pid {pid}", result.method);
+                    }
+                    None => {
+                        let _ = writeln!(out.stdout, "launched ({})", result.method);
+                    }
+                }
+            }
+        }
+        Command::Processes => {
+            let list = engine.process_list()?;
+            if json {
+                out.push_json(&list);
+            } else {
+                for p in &list {
+                    let _ = writeln!(
+                        out.stdout,
+                        "{:>6} {:<8} {}",
+                        p.process_id,
+                        p.integrity.as_deref().unwrap_or("-"),
+                        p.name
+                    );
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn run(cli: Cli, raw_args: Vec<String>) -> Result<ExitCode, WinwrightError> {
     let config = winwright_core::config::load_config(cli.config.as_deref())?;
     winwright_overlay::theme::set_choice(config.overlay.theme);
     tray_menu::remember_config_path(cli.config.clone());
     let json = cli.json;
+    let session_name = cli.session.clone();
+    let custom_config = cli.config.is_some();
     let Some(command) = cli.command else {
         unreachable!("main answers a missing command itself")
     };
@@ -737,17 +1294,29 @@ async fn run(cli: Cli) -> Result<(), WinwrightError> {
             } else {
                 println!("winwright {}", env!("CARGO_PKG_VERSION"));
             }
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
         Command::Config => {
-            print_json(&config);
-            return Ok(());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&config).expect("DTOs serialize")
+            );
+            return Ok(ExitCode::SUCCESS);
         }
-        Command::Doctor => return doctor::run(config).await,
-        Command::Setup(s) => return setup::run(s.dry_run, s.remove),
+        Command::Doctor => return doctor::run(config).await.map(|()| ExitCode::SUCCESS),
+        Command::Setup(s) => {
+            return setup::run(s.dry_run, s.remove).map(|()| ExitCode::SUCCESS);
+        }
         Command::Mcp(m) => {
             check_mcp_enabled(&config)?;
-            return serve_mcp(config, m.taint_file).await;
+            return serve_mcp(config, m.taint_file)
+                .await
+                .map(|()| ExitCode::SUCCESS);
+        }
+        Command::Serve(s) => {
+            return serve_daemon(config, s.idle_minutes)
+                .await
+                .map(|()| ExitCode::SUCCESS);
         }
         Command::Audit(a) => {
             let Some(path) = winwright_core::audit::AuditLog::default_path() else {
@@ -767,344 +1336,43 @@ async fn run(cli: Cli) -> Result<(), WinwrightError> {
                     println!("{line}");
                 }
             }
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
         other => other,
     };
 
-    let max_nodes = config.automation.max_snapshot_nodes;
+    // Auto-connect to a running per-user daemon unless custom --config was passed or the command
+    // is interactive/long-lived.
+    if !custom_config
+        && daemon::is_forwardable(&command)
+        && let Some(path) = daemon::info_path()
+        && let Some(resp) = daemon::try_forward(&path, &session_name, json, &raw_args)
+    {
+        print!("{}", resp.stdout);
+        eprint!("{}", resp.stderr);
+        return Ok(if resp.exit_code == 0 {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(resp.exit_code.clamp(1, 255) as u8)
+        });
+    }
+
+    let session_id = SessionId::parse(&session_name)
+        .ok_or_else(|| WinwrightError::invalid(format!("invalid session name {session_name:?}")))?;
     let extras = Extras::for_command(&command, &config);
     let engine = build_engine(config, extras)?;
-    match command {
-        Command::Version
-        | Command::Config
-        | Command::Mcp(_)
-        | Command::Audit(_)
-        | Command::Doctor
-        | Command::Setup(_)
-        | Command::Inspector => unreachable!("handled above"),
-        Command::Windows => {
-            let windows = engine.list_windows()?;
-            if json {
-                print_json(&windows);
-            } else {
-                print_windows(&windows);
-            }
-        }
-        Command::Snapshot(a) => {
-            let request = SnapshotRequest {
-                target: a.scope.target(),
-                interactive_only: !a.all,
-                include_text: !a.no_text,
-                include_bounds: a.bounds,
-                include_patterns: a.patterns,
-                max_depth: a.max_depth,
-                max_nodes: a.max_nodes.unwrap_or(max_nodes),
-                include_offscreen: a.offscreen,
-                max_list_items: a.max_list_items,
-                raw_debug: a.raw,
-                structured: a.structured,
-                diff: a.diff,
-            };
-            let session = engine.session(&cli_session(), "cli")?;
-            let snapshot = engine.snapshot(&session, request).await?;
-            if json {
-                print_json(&snapshot);
-            } else {
-                print!("{}", snapshot.tree);
-                if let Some(diff) = &snapshot.diff {
-                    print!("{diff}");
-                }
-                for w in &snapshot.warnings {
-                    eprintln!("warning: {w}");
-                }
-            }
-        }
-        Command::Inspect(a) => {
-            let request = match (a.focused, a.at) {
-                (true, _) => InspectRequest::Focused,
-                (_, Some(p)) => InspectRequest::Point(p),
-                _ => InspectRequest::UnderCursor,
-            };
-            let session = engine.session(&cli_session(), "cli")?;
-            let details = engine.inspect(&session, request).await?;
-            if json {
-                print_json(&details);
-            } else {
-                print_details(&details);
-            }
-        }
-        Command::Find(a) => {
-            let session = engine.session(&cli_session(), "cli")?;
-            let found = engine.find(&session, a.request()).await?;
-            if json {
-                print_json(&found);
-            } else {
-                print_found(&found);
-            }
-        }
-        Command::Click(a) => {
-            let button = if a.right {
-                MouseButton::Right
-            } else if a.middle {
-                MouseButton::Middle
-            } else {
-                MouseButton::Left
-            };
-            let action = DesktopAction::Click {
-                target: a.target.target()?,
-                button,
-                click_count: if a.double { 2 } else { 1 },
-                force_physical: a.physical,
-            };
-            act(&engine, action, json).await?;
-        }
-        Command::Fill(a) => {
-            let action = DesktopAction::Fill {
-                target: a.target.target()?,
-                text: a.value,
-                clear: !a.append,
-            };
-            act(&engine, action, json).await?;
-        }
-        Command::Type(a) => {
-            let action = DesktopAction::TypeText {
-                target: a.target.optional_target()?,
-                text: a.value,
-            };
-            act(&engine, action, json).await?;
-        }
-        Command::Focus(t) => {
-            act(
-                &engine,
-                DesktopAction::Focus {
-                    target: t.target()?,
-                },
-                json,
-            )
-            .await?
-        }
-        Command::Check(t) => {
-            act(
-                &engine,
-                DesktopAction::Check {
-                    target: t.target()?,
-                },
-                json,
-            )
-            .await?
-        }
-        Command::Uncheck(t) => {
-            act(
-                &engine,
-                DesktopAction::Uncheck {
-                    target: t.target()?,
-                },
-                json,
-            )
-            .await?
-        }
-        Command::Toggle(t) => {
-            act(
-                &engine,
-                DesktopAction::Toggle {
-                    target: t.target()?,
-                },
-                json,
-            )
-            .await?
-        }
-        Command::Expand(t) => {
-            act(
-                &engine,
-                DesktopAction::Expand {
-                    target: t.target()?,
-                },
-                json,
-            )
-            .await?
-        }
-        Command::Collapse(t) => {
-            act(
-                &engine,
-                DesktopAction::Collapse {
-                    target: t.target()?,
-                },
-                json,
-            )
-            .await?
-        }
-        Command::Select(a) => {
-            let action = DesktopAction::Select {
-                target: a.target.target()?,
-                option: a.option,
-            };
-            act(&engine, action, json).await?;
-        }
-        Command::Scroll(a) => {
-            let action = DesktopAction::Scroll {
-                target: a.target.target()?,
-                direction: a.direction.into(),
-                amount: a.amount,
-            };
-            act(&engine, action, json).await?;
-        }
-        Command::Press(a) => {
-            let action = DesktopAction::Press {
-                target: a.target.optional_target()?,
-                keys: parse_chord(&a.keys).map_err(WinwrightError::invalid)?,
-            };
-            act(&engine, action, json).await?;
-        }
-        Command::Read(a) => {
-            let action = DesktopAction::ReadText {
-                target: a.target.target()?,
-                max_chars: a.max_chars,
-            };
-            act(&engine, action, json).await?;
-        }
-        Command::Window(a) => {
-            let session = engine.session(&cli_session(), "cli")?;
-            let result = engine.window_action(&session, a.action()?).await?;
-            if json {
-                print_json(&result);
-            } else {
-                print_action(&result);
-            }
-        }
-        Command::Wait(a) => {
-            let session = engine.session(&cli_session(), "cli")?;
-            let result = engine.wait_for(&session, a.request()?).await?;
-            if json {
-                print_json(&result);
-            } else {
-                let what = result
-                    .element
-                    .as_ref()
-                    .map(|e| format!(" {:?} {:?} [{}]", e.role, e.name, e.reference))
-                    .or_else(|| {
-                        result
-                            .window
-                            .as_ref()
-                            .map(|w| format!(" window {:?}", w.title))
-                    })
-                    .unwrap_or_default();
-                println!(
-                    "ok {:?}{what} after {} ms ({} checks, {} events)",
-                    result.state, result.elapsed_ms, result.checks, result.events
-                );
-            }
-        }
-        Command::Screenshot(a) => {
-            let session = engine.session(&cli_session(), "cli")?;
-            let image = engine.screenshot(&session, a.request()?).await?;
-            std::fs::write(&a.out, &image.bytes).map_err(|e| {
-                WinwrightError::invalid(format!("cannot write {}: {e}", a.out.display()))
-            })?;
-            let info = serde_json::json!({
-                "path": a.out.display().to_string(),
-                "width": image.width,
-                "height": image.height,
-                "origin": [image.origin.x, image.origin.y],
-                "dpi": image.dpi,
-                "bytes": image.bytes.len(),
-            });
-            if json {
-                print_json(&info);
-            } else {
-                println!(
-                    "saved {} ({}x{} at {},{}; {} dpi)",
-                    a.out.display(),
-                    image.width,
-                    image.height,
-                    image.origin.x,
-                    image.origin.y,
-                    image.dpi
-                );
-            }
-        }
-        Command::Ocr(a) => {
-            let session = engine.session(&cli_session(), "cli")?;
-            let text = engine.screen_text(&session, a.target()?).await?;
-            print_ocr(&text, a.find.as_deref(), json);
-        }
-        Command::Highlight(a) => {
-            use winwright_contracts::overlay::{HighlightRequest, OverlayStyle};
-            if !extras.overlay {
-                return Err(overlays_disabled());
-            }
-            let session = engine.session(&cli_session(), "cli")?;
-            let result = engine
-                .highlight(
-                    &session,
-                    HighlightRequest {
-                        target: a.target.target()?,
-                        style: match a.style {
-                            args::OverlayStyleArg::Highlight => OverlayStyle::Highlight,
-                            args::OverlayStyleArg::Arrow => OverlayStyle::Arrow,
-                            args::OverlayStyleArg::ClickMarker => OverlayStyle::ClickMarker,
-                        },
-                        label: a.caption,
-                        step: None,
-                        color: None,
-                        duration_ms: Some(a.duration_ms.max(1)),
-                    },
-                )
-                .await?;
-            if json {
-                print_json(&result);
-            } else {
-                println!("highlighting {} [{}]", result.target, result.reference);
-            }
-            // Overlays live on this process's UI thread: stay alive while one is shown.
-            tokio::time::sleep(std::time::Duration::from_millis(a.duration_ms)).await;
-            engine.clear_overlays(None)?;
-        }
-        Command::Launch(a) => {
-            let session = engine.session(&cli_session(), "cli")?;
-            let result = engine
-                .launch_app(
-                    &session,
-                    winwright_contracts::system::LaunchRequest {
-                        app: a.app,
-                        args: a.args,
-                        working_dir: None,
-                    },
-                )
-                .await?;
-            if json {
-                print_json(&result);
-            } else {
-                match result.process_id {
-                    Some(pid) => println!("launched ({}) pid {pid}", result.method),
-                    None => println!("launched ({})", result.method),
-                }
-            }
-        }
-        Command::Processes => {
-            let list = engine.process_list()?;
-            if json {
-                print_json(&list);
-            } else {
-                for p in &list {
-                    println!(
-                        "{:>6} {:<8} {}",
-                        p.process_id,
-                        p.integrity.as_deref().unwrap_or("-"),
-                        p.name
-                    );
-                }
-            }
-        }
-    }
-    Ok(())
+    let out = execute_command(&engine, &session_id, command, json, None).await?;
+    print!("{}", out.stdout);
+    eprint!("{}", out.stderr);
+    Ok(ExitCode::SUCCESS)
 }
 
 fn main() -> ExitCode {
     init_logging();
     // Must precede any HWND creation so every coordinate is physical pixels.
     winwright_win32::enable_per_monitor_dpi_awareness();
-    let cli = Cli::parse();
+    let raw_args: Vec<String> = std::env::args().collect();
+    let cli = Cli::parse_from(&raw_args);
     let json = cli.json_errors();
     match cli.command {
         // The Inspector drives its own window loop and runtime on this thread.
@@ -1119,7 +1387,10 @@ fn main() -> ExitCode {
         .enable_time()
         .build()
         .expect("tokio runtime");
-    report(runtime.block_on(run(cli)), json)
+    match runtime.block_on(run(cli, raw_args)) {
+        Ok(code) => code,
+        Err(err) => report(Err(err), json),
+    }
 }
 
 /// `winwright` alone: what it is and where it runs, then the commands.

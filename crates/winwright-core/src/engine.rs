@@ -34,7 +34,7 @@ use winwright_security::Policy;
 use crate::audit::{AuditEvent, AuditLog, now_ms};
 use crate::lease::{ActionLease, LeaseGuard};
 use crate::refs::NewRef;
-use crate::session::{Session, SessionRegistry};
+use crate::session::{CachedSnapshot, Session, SessionRegistry};
 use crate::snapshot::{Compressor, element_info, fingerprint_step};
 
 /// Snapshots older than this many generations may be pruned once past their TTL.
@@ -72,7 +72,6 @@ pub(crate) struct Limits {
 
 pub(crate) struct Captured {
     pub trees: Vec<(UiTree, Option<u64>)>,
-    pub active: Option<WindowInfo>,
     pub warnings: Vec<String>,
 }
 
@@ -242,6 +241,37 @@ fn multi_page_shell_suffix(title: &str) -> Option<&'static str> {
         "settings" => Some("settings"),
         "file explorer" => Some("file explorer"),
         _ => None,
+    }
+}
+
+/// Hash of snapshot options affecting emitted tree shape.
+fn snapshot_options_key(req: &SnapshotRequest) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    req.interactive_only.hash(&mut h);
+    req.include_text.hash(&mut h);
+    req.include_bounds.hash(&mut h);
+    req.include_patterns.hash(&mut h);
+    req.include_offscreen.hash(&mut h);
+    req.max_depth.hash(&mut h);
+    req.max_nodes.hash(&mut h);
+    req.max_list_items.hash(&mut h);
+    req.raw_debug.hash(&mut h);
+    req.structured.hash(&mut h);
+    h.finish()
+}
+
+fn scope_key_for(target: &SnapshotTarget, window_ids: &[Option<u64>]) -> String {
+    let mut windows: Vec<String> = window_ids
+        .iter()
+        .map(|w| w.map_or("?".to_owned(), |h| format!("{h:#x}")))
+        .collect();
+    windows.sort();
+    match target {
+        SnapshotTarget::Subtree { reference } => {
+            format!("sub:{reference}:{}", windows.join(","))
+        }
+        _ => format!("win:{}", windows.join(",")),
     }
 }
 
@@ -802,13 +832,9 @@ impl Engine {
         limits: Limits,
         ctx: &OperationContext,
     ) -> WinwrightResult<Captured> {
-        let (roots, active) = self.resolve_roots(session, target)?;
+        let (roots, _) = self.resolve_roots(session, target)?;
         let (trees, warnings) = self.capture_roots(roots, limits, ctx).await?;
-        Ok(Captured {
-            trees,
-            active,
-            warnings,
-        })
+        Ok(Captured { trees, warnings })
     }
 
     pub(crate) async fn release(&self, keys: Vec<winwright_contracts::backend::ElementKey>) {
@@ -829,6 +855,78 @@ impl Engine {
         self.observe("desktop_snapshot")?;
         let ctx = session.operation(self.timeout())?;
         let epoch = self.uia.worker_epoch();
+        let options_key = snapshot_options_key(&request);
+        let (roots, active) = self.resolve_roots(session, &request.target)?;
+        let root_windows: Vec<Option<u64>> = roots.iter().map(|r| r.window).collect();
+        let scope_key = scope_key_for(&request.target, &root_windows);
+        let mut window_titles: Vec<(u64, String)> = root_windows
+            .iter()
+            .filter_map(|&w| {
+                let hwnd = w?;
+                let title = self
+                    .windows
+                    .window(hwnd)
+                    .ok()
+                    .flatten()
+                    .map(|info| info.title)
+                    .unwrap_or_default();
+                Some((hwnd, title))
+            })
+            .collect();
+        window_titles.sort_by_key(|(hwnd, _)| *hwnd);
+
+        // Ensure UIA events are attached for event-driven diffing, then sample the counter
+        // BEFORE walking so any event firing mid-walk invalidates the next cached diff.
+        {
+            let mut state = session.state();
+            if state.snapshot_events.is_none() {
+                state.snapshot_events = self.uia.events();
+            }
+            let current_event_gen = self.uia.event_generation();
+            if request.diff
+                && !request.structured
+                && let Some(event_gen) = current_event_gen
+                && let Some(cached) = state.snapshots.get(&scope_key)
+                && cached.worker_epoch == epoch
+                && cached.options_key == options_key
+                && cached.window_titles == window_titles
+                && cached.event_gen == Some(event_gen)
+            {
+                let prev_gen = cached.generation;
+                let node_count = cached.node_count;
+                let truncated = cached.truncated;
+                let first_root_ref = cached.first_root_ref.clone();
+                state.generation += 1;
+                let generation = state.generation;
+                // Keep cached snapshot generation aligned so refs stay alive across skipped diffs.
+                if let Some(entry) = state.snapshots.get_mut(&scope_key) {
+                    entry.generation = generation;
+                }
+                let diff = format!(
+                    "DIFF {} -> {}\n(no changes)\n",
+                    format_generation(prev_gen),
+                    format_generation(generation)
+                );
+                return Ok(DesktopSnapshot {
+                    session: session.id.to_string(),
+                    generation: format_generation(generation),
+                    active_window: active.as_ref().map(|w| WindowSummary {
+                        reference: first_root_ref,
+                        hwnd: Some(w.hwnd),
+                        title: w.title.clone(),
+                        process: w.process_name.clone(),
+                    }),
+                    tree: String::new(),
+                    node_count,
+                    truncated,
+                    warnings: Vec::new(),
+                    nodes: None,
+                    diff: Some(diff),
+                });
+            }
+        }
+        let before_event_gen = self.uia.event_generation();
+
         let limits = Limits {
             // Give raw UIA walk depth headroom so flattened unnamed panes don't hide controls.
             max_depth: if request.raw_debug {
@@ -847,28 +945,9 @@ impl Engine {
             max_children: request.max_list_items.saturating_mul(10).max(200),
             include_offscreen: request.include_offscreen,
         };
-        let Captured {
-            trees,
-            active,
-            mut warnings,
-        } = self
-            .capture_scope(session, &request.target, limits, &ctx)
-            .await?;
+        let (trees, mut warnings) = self.capture_roots(roots, limits, &ctx).await?;
 
         let now = Instant::now();
-        let scope_key = {
-            let mut windows: Vec<String> = trees
-                .iter()
-                .map(|(_, w)| w.map_or("?".to_owned(), |h| format!("{h:#x}")))
-                .collect();
-            windows.sort();
-            match &request.target {
-                SnapshotTarget::Subtree { reference } => {
-                    format!("sub:{reference}:{}", windows.join(","))
-                }
-                _ => format!("win:{}", windows.join(",")),
-            }
-        };
         let (snapshot, release) = {
             let mut state = session.state();
             state.generation += 1;
@@ -880,11 +959,11 @@ impl Engine {
             }
             let lines = crate::diff::lines(&compressor.text);
             let diff = if request.diff {
-                state.snapshots.get(&scope_key).map(|(previous, old)| {
+                state.snapshots.get(&scope_key).map(|prev| {
                     crate::diff::render(
-                        &format_generation(*previous),
+                        &format_generation(prev.generation),
                         &format_generation(generation),
-                        old,
+                        &prev.lines,
                         &lines,
                     )
                     .0
@@ -903,12 +982,26 @@ impl Engine {
                 && let Some(oldest) = state
                     .snapshots
                     .iter()
-                    .min_by_key(|(_, (g, _))| *g)
+                    .min_by_key(|(_, c)| c.generation)
                     .map(|(k, _)| k.clone())
             {
                 state.snapshots.remove(&oldest);
             }
-            state.snapshots.insert(scope_key, (generation, lines));
+            let first_root_ref = compressor.first_root_ref.clone().unwrap_or_default();
+            state.snapshots.insert(
+                scope_key,
+                CachedSnapshot {
+                    generation,
+                    lines,
+                    event_gen: before_event_gen,
+                    worker_epoch: epoch,
+                    node_count: compressor.emitted,
+                    truncated: compressor.truncated,
+                    options_key,
+                    window_titles,
+                    first_root_ref: first_root_ref.clone(),
+                },
+            );
             let plain: Vec<UiTree> = trees.into_iter().map(|(t, _)| t).collect();
             let mut release = compressor.unreferenced_keys(&plain);
             release.extend(state.refs.prune(
@@ -928,7 +1021,7 @@ impl Engine {
                 session: session.id.to_string(),
                 generation: format_generation(generation),
                 active_window: active.as_ref().map(|w| WindowSummary {
-                    reference: compressor.first_root_ref.clone().unwrap_or_default(),
+                    reference: first_root_ref,
                     hwnd: Some(w.hwnd),
                     title: w.title.clone(),
                     process: w.process_name.clone(),

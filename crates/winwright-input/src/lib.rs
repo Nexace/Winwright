@@ -34,6 +34,7 @@
 //! # Logging
 //! `tracing` events carry operation names and counts only, never typed text or keys (spec §54).
 
+mod clipboard;
 mod keys;
 mod plan;
 mod sys;
@@ -59,6 +60,8 @@ const RIGHT_CLICK_HOLD: Duration = Duration::from_millis(30);
 const CHORD_HOLD: Duration = Duration::from_millis(20);
 /// Pause between `type_text` batches, letting the target drain its input queue.
 const TEXT_BATCH_GAP: Duration = Duration::from_millis(5);
+/// Wait after Ctrl+V so the target app reads the clipboard before we restore it.
+const PASTE_SETTLE: Duration = Duration::from_millis(60);
 /// Input from the person this recently holds injected input back ...
 const HANDS_OFF_MS: u32 = 1_500;
 /// ... for at most this long, then the action is refused.
@@ -152,6 +155,14 @@ impl InputBackend for SendInputBackend {
 
     fn type_text<'a>(&'a self, text: &'a str, ctx: &'a OperationContext) -> BackendFuture<'a, ()> {
         Box::pin(self.engine.type_text(text, ctx))
+    }
+
+    fn paste_text<'a>(
+        &'a self,
+        text: &'a str,
+        ctx: &'a OperationContext,
+    ) -> BackendFuture<'a, bool> {
+        Box::pin(self.engine.paste_text(text, ctx))
     }
 
     fn press_keys<'a>(
@@ -438,6 +449,26 @@ impl<P: Platform> Engine<P> {
             seq.send(batch)?;
         }
         Ok(())
+    }
+
+    async fn paste_text(&self, text: &str, ctx: &OperationContext) -> WinwrightResult<bool> {
+        let chord = plan::plan_chord(&[Key::Ctrl, Key::Char('v')], &self.platform)?;
+        let mut seq = self.begin("paste_text", ctx).await?;
+        let guard = match clipboard::save_and_set(text) {
+            Ok(g) => g,
+            Err(reason) => {
+                tracing::debug!(reason, "clipboard unavailable; falling back to typing");
+                return Ok(false);
+            }
+        };
+        tracing::debug!(chars = text.chars().count(), "paste_text");
+        seq.send(&chord.press)?;
+        // Not cancellable: once pressed, the release must follow.
+        tokio::time::sleep(CHORD_HOLD).await;
+        seq.send(&chord.release)?;
+        tokio::time::sleep(PASTE_SETTLE).await;
+        guard.restore_now();
+        Ok(true)
     }
 
     async fn press_keys(&self, keys: &[Key], ctx: &OperationContext) -> WinwrightResult<()> {

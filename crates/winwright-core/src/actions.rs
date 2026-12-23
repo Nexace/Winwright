@@ -108,9 +108,22 @@ fn action_timeout(base: Duration, action: &DesktopAction) -> Duration {
     (base + PER_CHAR * u32::try_from(chars).unwrap_or(u32::MAX)).min(MAX.max(base))
 }
 
-const SETTLE: Duration = Duration::from_millis(350);
-const SETTLE_POLL: Duration = Duration::from_millis(25);
+const SETTLE: Duration = Duration::from_millis(200);
+const SETTLE_POLL: Duration = Duration::from_millis(15);
 const MAX_TEXT_CHARS: usize = 10_000;
+const CLIPBOARD_PASTE_MIN_CHARS: usize = 32;
+
+/// True when `fill` should prefer clipboard paste over per-character `SendInput`: long,
+/// multiline, or non-ASCII text, unless the target is sensitive and clipboard secrets are blocked.
+fn should_clipboard_paste(text: &str, sensitive: bool, allow_clipboard_secrets: bool) -> bool {
+    if sensitive && !allow_clipboard_secrets {
+        return false;
+    }
+    !text.is_empty()
+        && (text.chars().count() > CLIPBOARD_PASTE_MIN_CHARS
+            || text.contains(['\n', '\r'])
+            || !text.is_ascii())
+}
 
 /// Benign OS window-management chords (snap / maximize / minimize).
 fn is_benign_win_chord(keys: &[Key]) -> bool {
@@ -182,7 +195,6 @@ impl Step {
 #[derive(Clone, Debug, PartialEq)]
 enum Expect {
     Selected,
-    Toggle(ToggleState),
     ToggleChangedFrom(Option<ToggleState>),
     Expand(ExpandState),
     Visible,
@@ -201,7 +213,6 @@ impl Expect {
     fn met(&self, p: &UiProps) -> bool {
         match self {
             Self::Selected => p.selected == Some(true),
-            Self::Toggle(t) => p.toggle_state == Some(*t),
             Self::ToggleChangedFrom(before) => {
                 p.toggle_state.is_some() && p.toggle_state != *before
             }
@@ -1741,16 +1752,49 @@ impl Engine {
             // Contenteditable/document editors often place the caret at the start on focus.
             input.press_keys(&[Key::Ctrl, Key::End], ctx).await?;
         }
-        let watched_before = self.watched_text(r, ctx).await;
-        let stalled = match watched_before.as_deref() {
-            Some(before) => self.type_watching(r, before, text, ctx).await?,
-            None => {
-                input.type_text(text, ctx).await?;
+        let sensitive = is_sensitive(&r.props);
+        let use_clipboard = should_clipboard_paste(
+            text,
+            sensitive,
+            self.policy.config().allow_clipboard_secrets,
+        );
+        let (watched_before, pasted, stalled) = if use_clipboard {
+            let watched = if sensitive {
                 None
+            } else {
+                self.watched_text(r, ctx).await
+            };
+            match input.paste_text(text, ctx).await {
+                Ok(true) => (watched, true, None),
+                Ok(false) => {
+                    let stalled = match watched.as_deref() {
+                        Some(before) => self.type_watching(r, before, text, ctx).await?,
+                        None => {
+                            input.type_text(text, ctx).await?;
+                            None
+                        }
+                    };
+                    (watched, false, stalled)
+                }
+                Err(e) => return Err(e),
             }
+        } else {
+            let watched = self.watched_text(r, ctx).await;
+            let stalled = match watched.as_deref() {
+                Some(before) => self.type_watching(r, before, text, ctx).await?,
+                None => {
+                    input.type_text(text, ctx).await?;
+                    None
+                }
+            };
+            (watched, false, stalled)
         };
         let mut step = Step::new(ActionMethod::PhysicalKeyboard);
-        step.warnings.push("used physical keyboard input".into());
+        step.warnings.push(if pasted {
+            "used clipboard paste (restored prior clipboard)".into()
+        } else {
+            "used physical keyboard input".into()
+        });
         if let Some(done) = stalled {
             stalled_warning(&mut step, done, text);
             step.baseline = Some(focused);
@@ -1762,7 +1806,7 @@ impl Engine {
             format!("{}{text}", focused.value.as_deref().unwrap_or_default())
         };
         step.baseline = Some(focused);
-        if is_sensitive(&r.props) {
+        if sensitive {
             step.warnings
                 .push("value not read back: sensitive field".into());
             return Ok(step);
@@ -1773,14 +1817,14 @@ impl Engine {
                 let expect = Expect::ExactValue(wanted);
                 step.verified = expect.met(&after);
                 step.expect = Some(expect);
-            } else if let Some(before) = watched_before.as_deref()
-                && let Some(now) = self.document_text(r, ctx).await
-            {
+            } else if let Some(now) = self.document_text(r, ctx).await {
                 // Documents (Notepad, contenteditable) expose TextPattern rather than ValuePattern.
                 step.verified = if clear {
                     line_breaks_as_newlines(&now) == line_breaks_as_newlines(&wanted)
                 } else {
-                    arrived(before, &now, text)
+                    watched_before
+                        .as_deref()
+                        .is_some_and(|before| arrived(before, &now, text))
                 };
             }
             step.after = Some(after);
@@ -2034,10 +2078,8 @@ impl Engine {
             None => final_state.is_some() && final_state != p.toggle_state,
         };
         step.after = after;
-        step.expect = Some(match target_state {
-            Some(t) => Expect::Toggle(t),
-            None => Expect::ToggleChangedFrom(p.toggle_state),
-        });
+        // `set_toggle` already polled up to SETTLE after toggling; don't double-wait in `execute_inner`.
+        step.expect = None;
         Ok(step)
     }
 
@@ -3041,5 +3083,22 @@ mod tests {
             visible_click_point(Some(name_pt), Some(half_off), &[screen]),
             Some(name_pt)
         );
+    }
+
+    #[test]
+    fn clipboard_paste_triggers_for_long_multiline_or_unicode_and_respects_policy() {
+        assert!(!should_clipboard_paste("", false, false));
+        assert!(!should_clipboard_paste(
+            "short ascii \"quotes\"",
+            false,
+            false
+        ));
+        assert!(!should_clipboard_paste(&"a".repeat(32), false, false));
+        assert!(should_clipboard_paste(&"a".repeat(33), false, false));
+        assert!(should_clipboard_paste("line1\nline2", false, false));
+        assert!(should_clipboard_paste("line1\rline2", false, false));
+        assert!(should_clipboard_paste("héllo 😀", false, false));
+        assert!(!should_clipboard_paste("secret\nline2", true, false));
+        assert!(should_clipboard_paste("secret\nline2", true, true));
     }
 }

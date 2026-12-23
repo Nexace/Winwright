@@ -10,7 +10,7 @@ mod props;
 mod worker;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use tokio::sync::{mpsc, oneshot};
@@ -31,6 +31,7 @@ pub struct UiaBackend {
     epoch: u64,
     events: tokio::sync::watch::Receiver<u64>,
     listeners: Arc<AtomicUsize>,
+    events_complete: Arc<AtomicBool>,
 }
 
 fn unavailable() -> WinwrightError {
@@ -48,7 +49,12 @@ impl UiaBackend {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (events_tx, events) = tokio::sync::watch::channel(0u64);
         let listeners = Arc::new(AtomicUsize::new(0));
-        let event_state = worker::EventState::new(Arc::new(events_tx), Arc::clone(&listeners));
+        let events_complete = Arc::new(AtomicBool::new(false));
+        let event_state = worker::EventState::new(
+            Arc::new(events_tx),
+            Arc::clone(&listeners),
+            Arc::clone(&events_complete),
+        );
         std::thread::Builder::new()
             .name(format!("winwright-uia-{epoch}"))
             .stack_size(8 * 1024 * 1024)
@@ -63,6 +69,7 @@ impl UiaBackend {
             epoch,
             events,
             listeners,
+            events_complete,
         })
     }
 
@@ -138,6 +145,12 @@ impl UiAutomationBackend for UiaBackend {
             // A lost message is harmless: the worker reconciles after every command.
             let _ = tx.try_send(Command::SyncEvents);
         }))
+    }
+
+    fn event_generation(&self) -> Option<u64> {
+        self.events_complete
+            .load(Ordering::Acquire)
+            .then(|| *self.events.borrow())
     }
 
     fn capture_tree<'a>(
@@ -232,6 +245,7 @@ mod tests {
             epoch: 1,
             events,
             listeners: Arc::new(AtomicUsize::new(0)),
+            events_complete: Arc::new(AtomicBool::new(false)),
         };
         (backend, rx)
     }

@@ -1,6 +1,8 @@
-//! Windows.Graphics.Capture single-frame grabs with explicit D3D11 and frame-pool ownership.
-//! Every object here lives and dies on the capture worker thread.
+//! Windows.Graphics.Capture frame grabs with reusable D3D11 device, staging texture, and
+//! bounded per-target capture sessions. Every object here lives and dies on the capture worker
+//! thread.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -18,8 +20,8 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
@@ -36,13 +38,35 @@ use crate::com::{platform, refused};
 use crate::raster::{Bgra, LocalRect, MAX_EDGE, clamp_to_frame, copy_rows, raw_len};
 use crate::worker::Deadline;
 
-/// Upper bound on waiting for the first frame, independent of the caller's deadline.
+/// Upper bound on waiting for the first frame of a new session.
 const FIRST_FRAME_CAP: Duration = Duration::from_secs(3);
+/// Wait for a fresh frame on an already-started session before reusing the last GPU frame.
+const REUSED_FRAME_WAIT: Duration = Duration::from_millis(80);
 /// Longest single wait between frame-pool polls, so cancellation is noticed promptly.
 const POLL_SLICE: Duration = Duration::from_millis(20);
-/// Capture items kept for reuse, and how long an unused one is kept.
+/// Capture sessions kept warm for reuse, and how long an unused session stays open.
 const KEEP_ITEMS: usize = 4;
-const ITEM_IDLE: Duration = Duration::from_secs(60);
+const SESSION_IDLE: Duration = Duration::from_secs(30);
+
+const DXGI_ERROR_DEVICE_REMOVED: i32 = 0x887A_0005_u32 as i32;
+const DXGI_ERROR_DEVICE_HUNG: i32 = 0x887A_0006_u32 as i32;
+const DXGI_ERROR_DEVICE_RESET: i32 = 0x887A_0007_u32 as i32;
+const DXGI_ERROR_DRIVER_INTERNAL_ERROR: i32 = 0x887A_0020_u32 as i32;
+
+/// True for DXGI HRESULTs indicating the D3D11 device must be discarded and recreated.
+pub(crate) fn is_device_lost_hr(hr: i32) -> bool {
+    matches!(
+        hr,
+        DXGI_ERROR_DEVICE_REMOVED
+            | DXGI_ERROR_DEVICE_HUNG
+            | DXGI_ERROR_DEVICE_RESET
+            | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    )
+}
+
+pub(crate) fn is_device_lost_err(err: &WinwrightError) -> bool {
+    matches!(err, WinwrightError::Platform { hresult, .. } if is_device_lost_hr(*hresult))
+}
 
 fn unavailable(reason: impl Into<String>) -> WinwrightError {
     WinwrightError::BackendUnavailable {
@@ -56,6 +80,8 @@ pub struct Wgc {
     context: ID3D11DeviceContext,
     device: IDirect3DDevice,
     interop: IGraphicsCaptureItemInterop,
+    /// Single reusable staging texture matching the most recent readback size.
+    staging: RefCell<Option<(u32, u32, ID3D11Texture2D)>>,
 }
 
 fn create_d3d(
@@ -110,7 +136,14 @@ impl Wgc {
             context,
             device,
             interop,
+            staging: RefCell::new(None),
         })
+    }
+
+    /// True if the underlying D3D11 device has been removed/reset and must be recreated.
+    pub fn device_lost(&self) -> bool {
+        // SAFETY: read-only status query on a live D3D11 device owned by this thread.
+        unsafe { self.d3d.GetDeviceRemovedReason() }.is_err()
     }
 
     pub fn window_item(&self, hwnd: HWND) -> WinwrightResult<GraphicsCaptureItem> {
@@ -125,15 +158,8 @@ impl Wgc {
             .map_err(|e| refused("GraphicsCaptureItem::CreateForMonitor", &e))
     }
 
-    /// Captures one frame of `item` and reads back `crop` (capture-local pixels; the whole
-    /// frame when `None`). The crop happens on the GPU, so small regions of large monitors only
-    /// read back the pixels they need.
-    pub fn grab(
-        &self,
-        item: &GraphicsCaptureItem,
-        crop: Option<LocalRect>,
-        deadline: &Deadline,
-    ) -> WinwrightResult<Bgra> {
+    /// Opens a free-threaded WGC session for `item` that can be kept warm across grabs.
+    pub fn open_session(&self, item: &GraphicsCaptureItem) -> WinwrightResult<Capture> {
         let size = item
             .Size()
             .map_err(|e| refused("GraphicsCaptureItem::Size", &e))?;
@@ -149,16 +175,19 @@ impl Wgc {
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &self.device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            1,
+            2,
             size,
         )
         .map_err(|e| platform("Direct3D11CaptureFramePool::CreateFreeThreaded", &e))?;
+        let (signal, arrivals) = mpsc::sync_channel::<()>(1);
         let mut capture = Capture {
             pool,
             arrived: None,
             session: None,
+            arrivals,
+            last_frame: None,
+            last_size: (0, 0),
         };
-        let (signal, arrivals) = mpsc::sync_channel::<()>(1);
         capture.arrived = Some(
             capture
                 .pool
@@ -182,17 +211,43 @@ impl Wgc {
         session
             .StartCapture()
             .map_err(|e| refused("GraphicsCaptureSession::StartCapture", &e))?;
-
-        let frame = capture.first_frame(&arrivals, deadline)?;
-        self.read_frame(&frame.0, crop)
-        // `frame` then `capture` drop here: frame, session, and pool are closed in that order.
+        Ok(capture)
     }
 
-    fn read_frame(
+    /// Reads the latest frame from `capture` (cropping `crop` on the GPU when requested).
+    /// When `reused` is true, waits briefly for a newer frame and falls back to the last GPU
+    /// frame if the screen has not repainted since the previous grab.
+    pub fn grab_from(
+        &self,
+        capture: &mut Capture,
+        crop: Option<LocalRect>,
+        reused: bool,
+        deadline: &Deadline,
+    ) -> WinwrightResult<Bgra> {
+        let fresh = if reused {
+            capture.latest_frame(REUSED_FRAME_WAIT, deadline)?
+        } else {
+            Some(capture.first_frame(deadline)?)
+        };
+        if let Some(frame) = fresh {
+            let (texture, width, height) = self.frame_texture(&frame.0)?;
+            self.save_last_frame(capture, &texture, width, height);
+            return self.read_texture(&texture, width, height, crop);
+        }
+        if let Some(last) = &capture.last_frame {
+            let (width, height) = capture.last_size;
+            return self.read_texture(last, width, height, crop);
+        }
+        let frame = capture.first_frame(deadline)?;
+        let (texture, width, height) = self.frame_texture(&frame.0)?;
+        self.save_last_frame(capture, &texture, width, height);
+        self.read_texture(&texture, width, height, crop)
+    }
+
+    fn frame_texture(
         &self,
         frame: &Direct3D11CaptureFrame,
-        crop: Option<LocalRect>,
-    ) -> WinwrightResult<Bgra> {
+    ) -> WinwrightResult<(ID3D11Texture2D, u32, u32)> {
         let surface = frame
             .Surface()
             .map_err(|e| platform("Direct3D11CaptureFrame::Surface", &e))?;
@@ -216,6 +271,70 @@ impl Wgc {
             .map_err(|e| platform("Direct3D11CaptureFrame::ContentSize", &e))?;
         let width = desc.Width.min(content.Width.max(0) as u32);
         let height = desc.Height.min(content.Height.max(0) as u32);
+        Ok((texture, width, height))
+    }
+
+    fn save_last_frame(
+        &self,
+        capture: &mut Capture,
+        texture: &ID3D11Texture2D,
+        width: u32,
+        height: u32,
+    ) {
+        if width == 0 || height == 0 || raw_len(width, height).is_err() {
+            return;
+        }
+        let need_new = capture.last_frame.is_none() || capture.last_size != (width, height);
+        if need_new {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: 0,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut copy: Option<ID3D11Texture2D> = None;
+            // SAFETY: valid texture description on this thread's live device.
+            if unsafe { self.d3d.CreateTexture2D(&desc, None, Some(&mut copy)) }.is_err() {
+                capture.last_frame = None;
+                capture.last_size = (0, 0);
+                return;
+            }
+            capture.last_frame = copy;
+            capture.last_size = (width, height);
+        }
+        if let Some(dst) = &capture.last_frame {
+            let src_box = D3D11_BOX {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: width,
+                bottom: height,
+                back: 1,
+            };
+            // SAFETY: both textures belong to this device with matching BGRA format.
+            unsafe {
+                self.context
+                    .CopySubresourceRegion(dst, 0, 0, 0, 0, texture, 0, Some(&src_box));
+            }
+        }
+    }
+
+    fn read_texture(
+        &self,
+        texture: &ID3D11Texture2D,
+        width: u32,
+        height: u32,
+        crop: Option<LocalRect>,
+    ) -> WinwrightResult<Bgra> {
         let full = LocalRect {
             x: 0,
             y: 0,
@@ -228,14 +347,19 @@ impl Wgc {
             }
         })?;
         raw_len(region.width, region.height)?;
-        self.read_back(&texture, region)
+        self.read_back(texture, region)
     }
 
-    /// Copies `region` of `texture` into a CPU-readable staging texture and reads it out.
-    fn read_back(&self, texture: &ID3D11Texture2D, region: LocalRect) -> WinwrightResult<Bgra> {
+    fn staging_for(&self, width: u32, height: u32) -> WinwrightResult<ID3D11Texture2D> {
+        if let Some((w, h, tex)) = self.staging.borrow().as_ref()
+            && *w == width
+            && *h == height
+        {
+            return Ok(tex.clone());
+        }
         let desc = D3D11_TEXTURE2D_DESC {
-            Width: region.width,
-            Height: region.height,
+            Width: width,
+            Height: height,
             MipLevels: 1,
             ArraySize: 1,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -252,10 +376,17 @@ impl Wgc {
         // SAFETY: `desc` describes a valid staging texture; the out pointer is a local Option.
         unsafe { self.d3d.CreateTexture2D(&desc, None, Some(&mut staging)) }
             .map_err(|e| platform("ID3D11Device::CreateTexture2D", &e))?;
-        let staging = staging.ok_or_else(|| WinwrightError::Platform {
+        let tex = staging.ok_or_else(|| WinwrightError::Platform {
             operation: "ID3D11Device::CreateTexture2D".into(),
             hresult: windows::Win32::Foundation::E_POINTER.0,
         })?;
+        *self.staging.borrow_mut() = Some((width, height, tex.clone()));
+        Ok(tex)
+    }
+
+    /// Copies `region` of `texture` into the reusable CPU-readable staging texture and reads it out.
+    fn read_back(&self, texture: &ID3D11Texture2D, region: LocalRect) -> WinwrightResult<Bgra> {
+        let staging = self.staging_for(region.width, region.height)?;
         let src_box = D3D11_BOX {
             left: region.x,
             top: region.y,
@@ -299,10 +430,13 @@ impl Wgc {
 }
 
 /// An active frame pool + session, closed (and the handler removed) on drop.
-struct Capture {
+pub struct Capture {
     pool: Direct3D11CaptureFramePool,
     arrived: Option<i64>,
     session: Option<GraphicsCaptureSession>,
+    arrivals: mpsc::Receiver<()>,
+    last_frame: Option<ID3D11Texture2D>,
+    last_size: (u32, u32),
 }
 
 /// Returns the frame's buffer to the pool on drop.
@@ -316,6 +450,7 @@ impl Drop for Frame {
 
 impl Drop for Capture {
     fn drop(&mut self) {
+        self.last_frame = None;
         if let Some(session) = self.session.take() {
             let _ = session.Close();
         }
@@ -342,60 +477,83 @@ impl Source {
     }
 }
 
-/// Recently made capture items. Making one takes ~50 ms, about half a screenshot; an item alone
-/// captures nothing (no session, no frames), so keeping a few is safe. One is reused only for
-/// the same window or monitor at the same bounds, and is dropped once its window closes.
+/// Reusable WGC sessions keyed by `(Source, bounds)`. Reusing both the item and session avoids
+/// recreating the frame pool and capture stream on every frame grab.
 #[derive(Default)]
 pub struct Items {
     entries: Vec<Cached>,
+}
+
+pub struct WarmSession {
+    pub item: GraphicsCaptureItem,
+    pub capture: Capture,
+}
+
+struct ClosedToken {
+    item: GraphicsCaptureItem,
+    token: i64,
+}
+
+impl Drop for ClosedToken {
+    fn drop(&mut self) {
+        let _ = self.item.RemoveClosed(self.token);
+    }
 }
 
 struct Cached {
     source: Source,
     bounds: PhysicalRect,
     item: GraphicsCaptureItem,
+    capture: Capture,
     closed: Arc<AtomicBool>,
-    token: Option<i64>,
+    _token: Option<ClosedToken>,
     used: Instant,
 }
 
-impl Drop for Cached {
-    fn drop(&mut self) {
-        if let Some(token) = self.token.take() {
-            let _ = self.item.RemoveClosed(token);
-        }
-    }
+/// Pure eviction helper for bounded session caches.
+fn should_evict(closed: bool, used: Instant, now: Instant, max_idle: Duration) -> bool {
+    closed || now.saturating_duration_since(used) >= max_idle
 }
 
 impl Items {
-    /// A kept item for `source` at `bounds`, taken out of the cache (`put` it back after use).
-    pub fn take(&mut self, source: Source, bounds: PhysicalRect) -> Option<GraphicsCaptureItem> {
+    /// A warm session for `source` at `bounds`, taken out of the cache (`put` it back after use).
+    pub fn take(&mut self, source: Source, bounds: PhysicalRect) -> Option<WarmSession> {
         let now = Instant::now();
         self.entries
-            .retain(|c| !c.closed.load(Ordering::Relaxed) && now - c.used < ITEM_IDLE);
+            .retain(|c| !should_evict(c.closed.load(Ordering::Relaxed), c.used, now, SESSION_IDLE));
         let i = self
             .entries
             .iter()
             .position(|c| c.source == source && c.bounds == bounds)?;
-        Some(self.entries.swap_remove(i).item.clone())
+        let entry = self.entries.swap_remove(i);
+        Some(WarmSession {
+            item: entry.item,
+            capture: entry.capture,
+        })
     }
 
-    pub fn put(&mut self, source: Source, bounds: PhysicalRect, item: GraphicsCaptureItem) {
+    pub fn put(&mut self, source: Source, bounds: PhysicalRect, warm: WarmSession) {
         self.entries.retain(|c| c.source != source);
         let closed = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&closed);
-        let token = item
+        let token = warm
+            .item
             .Closed(&TypedEventHandler::new(move |_, _| {
                 flag.store(true, Ordering::Relaxed);
                 Ok(())
             }))
-            .ok();
+            .ok()
+            .map(|token| ClosedToken {
+                item: warm.item.clone(),
+                token,
+            });
         self.entries.push(Cached {
             source,
             bounds,
-            item,
+            item: warm.item,
+            capture: warm.capture,
             closed,
-            token,
+            _token: token,
             used: Instant::now(),
         });
         if self.entries.len() > KEEP_ITEMS
@@ -404,16 +562,48 @@ impl Items {
             self.entries.swap_remove(oldest);
         }
     }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 impl Capture {
+    /// Drains any queued frames, keeping only the newest; returns `None` if none arrived within
+    /// `wait`.
+    fn latest_frame(&self, wait: Duration, deadline: &Deadline) -> WinwrightResult<Option<Frame>> {
+        let mut latest = None;
+        loop {
+            match self.pool.TryGetNextFrame() {
+                Ok(frame) => latest = Some(Frame(frame)),
+                Err(e) if e.code() == HRESULT(0) => break,
+                Err(e) => return Err(platform("Direct3D11CaptureFramePool::TryGetNextFrame", &e)),
+            }
+        }
+        if latest.is_some() {
+            return Ok(latest);
+        }
+        let limit = deadline.at.min(Instant::now() + wait);
+        loop {
+            if deadline.cancel.is_cancelled() {
+                return Err(WinwrightError::Cancelled);
+            }
+            let now = Instant::now();
+            if now >= limit {
+                return Ok(None);
+            }
+            let _ = self.arrivals.recv_timeout((limit - now).min(POLL_SLICE));
+            match self.pool.TryGetNextFrame() {
+                Ok(frame) => return Ok(Some(Frame(frame))),
+                Err(e) if e.code() == HRESULT(0) => {}
+                Err(e) => return Err(platform("Direct3D11CaptureFramePool::TryGetNextFrame", &e)),
+            }
+        }
+    }
+
     /// Waits for the first frame, woken by `FrameArrived` and bounded by the caller's deadline,
     /// cancellation, and [`FIRST_FRAME_CAP`].
-    fn first_frame(
-        &self,
-        arrivals: &mpsc::Receiver<()>,
-        deadline: &Deadline,
-    ) -> WinwrightResult<Frame> {
+    fn first_frame(&self, deadline: &Deadline) -> WinwrightResult<Frame> {
         let started = Instant::now();
         let limit = deadline.at.min(started + FIRST_FRAME_CAP);
         loop {
@@ -433,7 +623,30 @@ impl Capture {
                     elapsed_ms: started.elapsed().as_millis() as u64,
                 });
             }
-            let _ = arrivals.recv_timeout((limit - now).min(POLL_SLICE));
+            let _ = self.arrivals.recv_timeout((limit - now).min(POLL_SLICE));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_lost_detection_matches_dxgi_reset_codes() {
+        assert!(is_device_lost_hr(DXGI_ERROR_DEVICE_REMOVED));
+        assert!(is_device_lost_hr(DXGI_ERROR_DEVICE_HUNG));
+        assert!(is_device_lost_hr(DXGI_ERROR_DEVICE_RESET));
+        assert!(is_device_lost_hr(DXGI_ERROR_DRIVER_INTERNAL_ERROR));
+        assert!(!is_device_lost_hr(0));
+        assert!(!is_device_lost_hr(-2_147_024_809)); // E_INVALIDARG
+    }
+
+    #[test]
+    fn session_eviction_checks_closed_flag_and_idle_ttl() {
+        let now = Instant::now();
+        assert!(!should_evict(false, now, now, SESSION_IDLE));
+        assert!(should_evict(true, now, now, SESSION_IDLE));
+        assert!(should_evict(false, now - SESSION_IDLE, now, SESSION_IDLE));
     }
 }

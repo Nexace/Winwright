@@ -37,28 +37,28 @@ fn title_scope(window: &Option<String>) -> SnapshotTarget {
     }
 }
 
-/// Target an element by `ref` (preferred) or by locator fields.
+/// Target by `ref` or locator fields.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TargetFields {
-    /// Element ref from desktop_snapshot or desktop_find, e.g. "e12". Preferred over locators.
+    /// Element ref, e.g. "e12".
     #[serde(rename = "ref")]
     pub reference: Option<String>,
-    /// UIA role, e.g. Button, Edit, CheckBox, ComboBox, List, ListItem, MenuItem, TabItem, TreeItem, Link, Text, Document, Window.
+    /// UIA role.
     pub role: Option<String>,
     /// Accessible name.
     pub name: Option<String>,
-    /// Visible text (the element's name or value).
+    /// Name or value text.
     pub text: Option<String>,
     /// UIA AutomationId.
     pub automation_id: Option<String>,
-    /// Label of an input field, e.g. "File name".
+    /// Field label.
     pub label: Option<String>,
-    /// false = substring match. Default: exact (case-insensitive).
+    /// false = substring match.
     pub exact: Option<bool>,
-    /// Zero-based index among matches. Only use when several elements match.
+    /// 0-based match index.
     pub nth: Option<usize>,
-    /// Title (substring) of the window to search in. Default: the active window. "*" = all windows.
+    /// Window title substring ("*" = all).
     pub window: Option<String>,
 }
 
@@ -127,20 +127,18 @@ impl TargetFields {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotInput {
-    /// Window title (substring) to snapshot; "*" for all windows. Default: the active window.
+    /// Window title substring ("*" = all).
     pub window: Option<String>,
-    /// Snapshot only this element's subtree.
+    /// Subtree element ref.
     #[serde(rename = "ref")]
     pub reference: Option<String>,
-    /// true: return only changes since your previous snapshot of the same window(s).
+    /// Changes only since last snapshot.
     pub diff: Option<bool>,
-    /// true: include named non-interactive containers too.
+    /// Include non-interactive containers.
     pub all: Option<bool>,
     pub include_bounds: Option<bool>,
     pub include_offscreen: Option<bool>,
-    /// Default: the configured automation.maxSnapshotNodes (500).
     pub max_nodes: Option<u32>,
-    /// Default 12.
     pub max_depth: Option<u32>,
 }
 
@@ -242,11 +240,8 @@ pub enum ButtonInput {
 pub struct ClickInput {
     #[serde(flatten)]
     pub target: TargetFields,
-    /// Default left. Right/middle use real mouse input.
     pub button: Option<ButtonInput>,
-    /// Double-click with real mouse input.
     pub double_click: Option<bool>,
-    /// Click with real mouse input even when a UIA pattern exists.
     pub force_physical: Option<bool>,
 }
 
@@ -285,28 +280,23 @@ pub enum MouseOp {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MouseInput {
-    /// move (only the pointer), click, drag (to toX/toY), or scroll (the wheel).
     pub action: MouseOp,
-    /// Pixels from the left of `window` (the pixels of its desktop_screenshot), or of the
-    /// screen when no window is given.
+    /// X in window screenshot or screen px.
     pub x: i32,
-    /// Pixels from the top, like x.
+    /// Y in window screenshot or screen px.
     pub y: i32,
-    /// Title (substring) of the window x/y are relative to.
+    /// Window title substring.
     pub window: Option<String>,
-    /// Drag end, in the same pixels as x/y.
+    /// Drag end X.
     pub to_x: Option<i32>,
+    /// Drag end Y.
     pub to_y: Option<i32>,
-    /// The `scale` a scaled-down desktop_screenshot reported: x/y (and toX/toY) are then that
-    /// image's pixels. Default 1.
+    /// Resized screenshot scale (0, 1].
     pub scale: Option<f64>,
-    /// Default left.
     pub button: Option<ButtonInput>,
-    /// Double-click.
     pub double_click: Option<bool>,
-    /// For scroll; default down.
     pub direction: Option<ScrollDirection>,
-    /// For scroll: wheel notches, 3 lines each (default 3).
+    /// Scroll notches (default 3).
     pub amount: Option<u32>,
 }
 
@@ -354,9 +344,7 @@ impl MouseInput {
 pub struct FillInput {
     #[serde(flatten)]
     pub target: TargetFields,
-    /// Text to put in the field.
     pub value: String,
-    /// true: append to the existing text instead of replacing it.
     pub append: Option<bool>,
 }
 
@@ -391,8 +379,7 @@ impl TypeInput {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PressInput {
-    /// Key chord, e.g. "Ctrl+S", "Enter", "Alt+F4", "Ctrl+Shift+Tab". Use "Plus" for +.
-    /// `key` is accepted too: models reach for it for a single chord.
+    /// Key chord, e.g. "Ctrl+S" ("Plus" for +).
     #[serde(alias = "key")]
     pub keys: String,
     #[serde(flatten)]
@@ -471,7 +458,6 @@ pub struct BatchInput {
 pub struct SelectInput {
     #[serde(flatten)]
     pub target: TargetFields,
-    /// Item to select inside the target (combo box, list, tab strip, tree). Omit to select the target itself.
     pub option: Option<String>,
 }
 
@@ -537,11 +523,8 @@ impl ExpandInput {
 pub struct ScrollInput {
     #[serde(flatten)]
     pub target: TargetFields,
-    /// Default down.
     pub direction: Option<ScrollDirection>,
-    /// Pages to scroll (default 1).
     pub amount: Option<u32>,
-    /// true: scroll the target element itself into view instead.
     pub into_view: Option<bool>,
 }
 
@@ -588,14 +571,12 @@ impl ReadTextInput {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WaitInput {
-    /// exists, missing, visible, hidden, enabled, disabled, focused, value, text, window-open, window-closed.
     pub state: WaitState,
-    /// Element target (ref or locator). For window-open/window-closed, `window` is the window title to wait for.
     #[serde(flatten)]
     pub target: TargetFields,
-    /// Expected value for the `value`/`text` states (exact=false for substring).
+    /// Expected text/value.
     pub value: Option<String>,
-    /// Default: the configured automation.defaultTimeoutMs (10000). Max 600000.
+    /// Timeout ms (default 10000, max 600000).
     pub timeout_ms: Option<u64>,
 }
 
@@ -652,19 +633,12 @@ pub enum WindowOp {
 #[serde(rename_all = "camelCase")]
 pub struct WindowInput {
     pub action: WindowOp,
-    /// Window title (substring).
     pub window: Option<String>,
-    /// Executable name, e.g. notepad.exe.
     pub process: Option<String>,
-    /// Window handle from desktop_windows.
     pub hwnd: Option<u64>,
-    /// For move: physical x.
     pub x: Option<i32>,
-    /// For move: physical y.
     pub y: Option<i32>,
-    /// For resize.
     pub width: Option<i32>,
-    /// For resize.
     pub height: Option<i32>,
 }
 
@@ -706,29 +680,25 @@ impl WindowInput {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreenshotInput {
-    /// Capture this element's on-screen bounds.
+    /// Element ref bounds.
     #[serde(rename = "ref")]
     pub reference: Option<String>,
-    /// Window title (substring). Default: the active window.
+    /// Window title substring.
     pub window: Option<String>,
-    /// Monitor index.
     pub monitor: Option<u32>,
-    /// Physical region [x, y, width, height].
+    /// [x, y, width, height] in physical px.
     pub region: Option<[i32; 4]>,
-    /// Every monitor in one image.
+    /// All monitors.
     pub desktop: Option<bool>,
-    /// Default jpeg (smaller); png for exact pixels.
+    /// Default jpeg.
     pub format: Option<ImageFormat>,
-    /// JPEG quality 1-100 (default 80).
+    /// JPEG quality 1-100.
     pub quality: Option<u8>,
-    /// Read the words on it with Windows OCR instead of returning the image: each line's text
-    /// and box in screen pixels. For apps whose snapshot tree lacks their text.
+    /// Return OCR text + screen boxes instead of image.
     pub ocr: Option<bool>,
-    /// With ocr: only the words or lines containing this text (any case), with the screen
-    /// point to click (desktop_mouse without window or scale).
+    /// Filter OCR matches with click coords.
     pub find: Option<String>,
-    /// For a window: draw each button, field and item's ref number on the image (12 = e12)
-    /// and list them, so you can act by ref (desktop_click ref=e12) on what you see.
+    /// Draw element ref numbers on window image.
     pub marks: Option<bool>,
 }
 
@@ -846,20 +816,17 @@ fn spot(
 pub struct HighlightInput {
     #[serde(flatten)]
     pub target: TargetFields,
-    /// Instead of an element: the center of a spot, in pixels of `window`'s desktop_screenshot
-    /// (or of the screen without `window`), for what has no element.
+    /// Spot center X (instead of ref/locator).
     pub x: Option<i32>,
+    /// Spot center Y.
     pub y: Option<i32>,
-    /// The spot's size around x/y (default 48 each).
     pub width: Option<u32>,
     pub height: Option<u32>,
-    /// The `scale` a scaled-down desktop_screenshot reported, when x/y come from it.
     pub scale: Option<f64>,
-    /// Text shown there, e.g. "Click here".
     pub caption: Option<String>,
-    /// pointer (default: a pointer with the caption in a bubble), highlight (a box), arrow, or clickMarker.
+    /// pointer (default), highlight, arrow, or clickMarker.
     pub style: Option<OverlayStyle>,
-    /// How long it stays (default 8000 ms).
+    /// Duration ms (default 8000).
     pub duration_ms: Option<u64>,
 }
 
@@ -905,23 +872,17 @@ impl HighlightInput {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct GuideStepInput {
-    /// What the person should do, e.g. "Click Develop" (at most 100 characters).
+    /// Step instruction (max 100 chars).
     pub caption: String,
-    /// The element to point at (a ref from desktop_snapshot or desktop_find), or give x/y.
     #[serde(rename = "ref")]
     pub reference: Option<String>,
-    /// The spot's center in pixels of `window`'s desktop_screenshot (or of the screen).
     pub x: Option<i32>,
     pub y: Option<i32>,
-    /// The spot's size (default 48 each): a click inside it does the step.
     pub width: Option<u32>,
     pub height: Option<u32>,
-    /// Title (substring) of the window x/y are relative to.
     pub window: Option<String>,
-    /// The `scale` a scaled-down desktop_screenshot reported, when x/y come from it.
     pub scale: Option<f64>,
-    /// click (default): wait for a click inside the spot. change: wait until the spot's pixels
-    /// change, for a step done with the keyboard (name the keys in the caption).
+    /// click (default) or change.
     pub wait: Option<GuideWait>,
 }
 
@@ -959,15 +920,13 @@ impl GuideStepInput {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct GuideInput {
-    /// 1 to 20 steps, shown one at a time. Give several only when all their spots are on
-    /// screen now (not inside a menu that has yet to open).
+    /// 1 to 20 steps.
     pub steps: Vec<GuideStepInput>,
     /// pointer (default), highlight, or arrow.
     pub style: Option<OverlayStyle>,
-    /// How long to wait for the person in all (default 50000 ms, at most 300000; some apps end
-    /// tool calls after 60 s).
+    /// Total wait ms (default 50000).
     pub timeout_ms: Option<u64>,
-    /// Also read each step's caption aloud with the Windows voice (default false).
+    /// Speak captions aloud.
     pub speak: Option<bool>,
 }
 
@@ -991,10 +950,9 @@ impl GuideInput {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordInput {
-    /// Stop after the person has been idle this long (default 15 s).
+    /// Idle stop seconds (default 15).
     pub idle_seconds: Option<u32>,
-    /// Stop after this long in all (default 120 s, at most 600; some apps end tool calls
-    /// after 60 s).
+    /// Max seconds (default 120, max 600).
     pub max_seconds: Option<u32>,
 }
 
@@ -1036,21 +994,18 @@ pub enum SessionAction {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionInput {
-    /// start a program, send it input, read its new output, list sessions, or stop one.
     pub action: SessionAction,
-    /// For start: the program (cmd.exe, git, a full path; found in System32, Windows or PATH).
+    /// Program for start.
     pub program: Option<String>,
-    /// For start: its arguments.
     pub args: Option<Vec<String>>,
-    /// For start: the folder it runs in.
     pub working_dir: Option<String>,
-    /// For input, read and stop: the session id that start returned.
+    /// Session id from start.
     pub id: Option<u32>,
-    /// For input: the text to send.
+    /// Input text.
     pub text: Option<String>,
-    /// For input: press Enter after the text (default true).
+    /// Press Enter (default true).
     pub enter: Option<bool>,
-    /// For start, input and read: how long to wait for output, in ms (default 2000, max 30000).
+    /// Wait ms (default 2000, max 30000).
     pub wait_ms: Option<u64>,
 }
 
@@ -1091,12 +1046,8 @@ impl SessionInput {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LaunchInput {
-    /// A name as the Start menu shows it (Discord, Adobe Lightroom Classic), notepad.exe, msedge,
-    /// a program path, a folder, or a document/image/media file. URIs:
-    /// http(s), mailto, ms-settings, shell:<folder>. Other files (shortcuts, scripts): start
-    /// the program that opens them with the file in `args`.
+    /// App name, executable, path, folder, or URI.
     pub app: String,
-    /// Arguments for an executable.
     pub args: Option<Vec<String>>,
 }
 

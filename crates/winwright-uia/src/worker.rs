@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::c_void;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use tokio::sync::{mpsc, oneshot};
@@ -29,7 +29,7 @@ use winwright_contracts::{WinwrightError, WinwrightResult};
 
 use crate::com::{ComApartment, platform};
 use crate::patterns;
-use crate::props::{cache_request, read_props, read_value, skip_children};
+use crate::props::{cache_request, prune_early, read_props, read_value, skip_children};
 
 /// HRESULT meaning "the element went away", which is expected mid-walk.
 const UIA_E_ELEMENTNOTAVAILABLE_HR: i32 = UIA_E_ELEMENTNOTAVAILABLE as i32;
@@ -73,14 +73,20 @@ pub enum Command {
 pub struct EventState {
     pub tx: Arc<tokio::sync::watch::Sender<u64>>,
     pub listeners: Arc<AtomicUsize>,
+    pub complete: Arc<AtomicBool>,
     subscribed: bool,
 }
 
 impl EventState {
-    pub fn new(tx: Arc<tokio::sync::watch::Sender<u64>>, listeners: Arc<AtomicUsize>) -> Self {
+    pub fn new(
+        tx: Arc<tokio::sync::watch::Sender<u64>>,
+        listeners: Arc<AtomicUsize>,
+        complete: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             tx,
             listeners,
+            complete,
             subscribed: false,
         }
     }
@@ -94,7 +100,8 @@ impl EventState {
 
     /// Attaches or detaches to match the listener count. A partial subscription (some
     /// handlers failed to register) still counts as attached, so what did register is removed
-    /// when the last listener leaves and is never registered twice meanwhile.
+    /// when the last listener leaves and is never registered twice meanwhile; `complete` stays
+    /// `false` so diffing falls back to a full re-walk.
     fn reconcile_with(
         &mut self,
         subscribe: impl FnOnce(Arc<tokio::sync::watch::Sender<u64>>) -> bool,
@@ -103,9 +110,11 @@ impl EventState {
         let want = self.listeners.load(Ordering::Acquire) > 0;
         if want && !self.subscribed {
             let complete = subscribe(Arc::clone(&self.tx));
+            self.complete.store(complete, Ordering::Release);
             self.subscribed = true;
             tracing::debug!(complete, "UIA events attached");
         } else if !want && self.subscribed {
+            self.complete.store(false, Ordering::Release);
             unsubscribe();
             self.subscribed = false;
             tracing::debug!("UIA events detached");
@@ -332,8 +341,9 @@ impl Worker {
             let cache_children = cache_request(
                 &automation,
                 TreeScope(TreeScope_Element.0 | TreeScope_Children.0),
+                false,
             )?;
-            let cache_element = cache_request(&automation, TreeScope_Element)?;
+            let cache_element = cache_request(&automation, TreeScope_Element, true)?;
             let walker = automation
                 .ControlViewWalker()
                 .map_err(|e| platform("ControlViewWalker", &e))?;
@@ -369,7 +379,7 @@ impl Worker {
         // SAFETY: COM call on an element owned by this thread.
         let fresh = unsafe { el.BuildUpdatedCache(&self.cache_element) }
             .map_err(|e| patterns::action_error("refresh", &format!("slot {}", key.slot), &e))?;
-        let mut props = read_props(&fresh);
+        let mut props = read_props(&fresh, true);
         read_value(&fresh, &mut props);
         self.slots.replace(key, fresh.clone());
         Ok((fresh, props))
@@ -399,7 +409,7 @@ impl Worker {
             _ => unsafe { el.BuildUpdatedCache(&self.cache_element) }
                 .ok()
                 .map(|updated| {
-                    let mut p = read_props(&updated);
+                    let mut p = read_props(&updated, true);
                     read_value(&updated, &mut p);
                     self.slots.replace(key, updated);
                     p
@@ -441,7 +451,7 @@ impl Worker {
             let Ok(child) = (unsafe { children.GetElement(i as i32) }) else {
                 continue;
             };
-            let cp = read_props(&child);
+            let cp = read_props(&child, false);
             if cp
                 .automation_id
                 .eq_ignore_ascii_case("System.ItemNameDisplay")
@@ -577,7 +587,7 @@ impl Worker {
         in_expanded_popup: bool,
         walk: &mut Walk,
     ) -> WinwrightResult<UiNode> {
-        let mut props = known.unwrap_or_else(|| read_props(&el));
+        let mut props = known.unwrap_or_else(|| read_props(&el, false));
         read_value(&el, &mut props);
         walk.count += 1;
         if !props.runtime_id.is_empty() {
@@ -622,8 +632,12 @@ impl Worker {
             let Ok(child) = (unsafe { children.GetElement(i as i32) }) else {
                 continue;
             };
-            let child_props = read_props(&child);
-            if child_props.offscreen && !walk.request.include_offscreen && !child_expanded_popup {
+            let child_props = read_props(&child, false);
+            if prune_early(
+                &child_props,
+                walk.request.include_offscreen,
+                child_expanded_popup,
+            ) {
                 continue;
             }
             if !child_props.runtime_id.is_empty() && walk.seen.contains(&child_props.runtime_id) {
@@ -685,7 +699,7 @@ impl Worker {
                     .map_err(|e| rebuild_error(key, &e))?,
             }
         };
-        let mut props = read_props(&el);
+        let mut props = read_props(&el, true);
         read_value(&el, &mut props);
 
         let mut ancestors = Vec::new();
@@ -706,7 +720,7 @@ impl Worker {
             if is_root {
                 break;
             }
-            ancestors.push(read_props(&parent));
+            ancestors.push(read_props(&parent, true));
             current = parent;
         }
         ancestors.reverse();
@@ -726,8 +740,76 @@ fn hwnd_class_name(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
+fn window_process_name(hwnd: HWND) -> String {
+    let mut pid: u32 = 0;
+    // SAFETY: reads the owning process id into a local u32.
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 {
+        return String::new();
+    }
+    // SAFETY: opens the process only for its image name and closes the handle immediately.
+    let Ok(proc_handle) = (unsafe {
+        windows::Win32::System::Threading::OpenProcess(
+            windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        )
+    }) else {
+        return String::new();
+    };
+    let mut buf = [0u16; 260];
+    let mut len = buf.len() as u32;
+    // SAFETY: `proc_handle` is a live handle from OpenProcess and `buf` is writable for `len` u16s.
+    let ok = unsafe {
+        windows::Win32::System::Threading::QueryFullProcessImageNameW(
+            proc_handle,
+            windows::Win32::System::Threading::PROCESS_NAME_FORMAT(0),
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .is_ok();
+    // SAFETY: closes the handle returned by OpenProcess above.
+    let _ = unsafe { windows::Win32::Foundation::CloseHandle(proc_handle) };
+    if !ok {
+        return String::new();
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    full.rsplit(['\\', '/']).next().unwrap_or(&full).to_owned()
+}
+
+/// True for known Chromium/Electron process names whose UIA document tree may start lazy.
+fn is_chromium_process_name(name: &str) -> bool {
+    let stem = name
+        .trim()
+        .to_ascii_lowercase()
+        .strip_suffix(".exe")
+        .unwrap_or(&name.trim().to_ascii_lowercase())
+        .to_owned();
+    matches!(
+        stem.as_str(),
+        "chrome"
+            | "msedge"
+            | "code"
+            | "electron"
+            | "discord"
+            | "slack"
+            | "brave"
+            | "vivaldi"
+            | "opera"
+            | "spotify"
+            | "teams"
+            | "ms-teams"
+            | "obsidian"
+            | "notion"
+    )
+}
+
 fn is_chromium_window(hwnd: HWND) -> bool {
     hwnd_class_name(hwnd).starts_with("Chrome_WidgetWin_")
+        || is_chromium_process_name(&window_process_name(hwnd))
 }
 
 /// True when a Chromium/Electron capture has no `Document` node or only empty `Document`s.
@@ -844,8 +926,10 @@ mod tests {
     #[test]
     fn partial_event_subscription_is_detached_and_never_duplicated() {
         let listeners = Arc::new(AtomicUsize::new(1));
+        let complete = Arc::new(AtomicBool::new(false));
         let (tx, _rx) = tokio::sync::watch::channel(0);
-        let mut events = EventState::new(Arc::new(tx), Arc::clone(&listeners));
+        let mut events =
+            EventState::new(Arc::new(tx), Arc::clone(&listeners), Arc::clone(&complete));
         let (subscribed, unsubscribed) = (Cell::new(0), Cell::new(0));
         let reconcile = |events: &mut EventState| {
             events.reconcile_with(
@@ -859,11 +943,32 @@ mod tests {
         reconcile(&mut events);
         reconcile(&mut events);
         assert_eq!(subscribed.get(), 1, "handlers are registered once per wait");
+        assert!(
+            !complete.load(Ordering::Acquire),
+            "partial subscribe stays incomplete"
+        );
         listeners.store(0, Ordering::Release);
         reconcile(&mut events);
         assert_eq!(unsubscribed.get(), 1, "what did register is removed");
         reconcile(&mut events);
         assert_eq!((subscribed.get(), unsubscribed.get()), (1, 1));
+    }
+
+    #[test]
+    fn chromium_process_names_match_common_electron_and_browser_apps() {
+        for name in [
+            "chrome.exe",
+            "MSEdge.EXE",
+            "Code.exe",
+            "electron",
+            "Discord.exe",
+            "Slack.exe",
+            "notion.exe",
+        ] {
+            assert!(is_chromium_process_name(name), "{name}");
+        }
+        assert!(!is_chromium_process_name("notepad.exe"));
+        assert!(!is_chromium_process_name("explorer.exe"));
     }
 
     #[test]

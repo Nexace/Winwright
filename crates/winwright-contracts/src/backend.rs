@@ -355,6 +355,13 @@ pub trait UiAutomationBackend: Send + Sync {
         None
     }
 
+    /// Current event counter when a complete event subscription is active.
+    /// Returns `None` if unsubscribed or any handler failed to register, so callers never skip a
+    /// walk based on an incomplete event stream.
+    fn event_generation(&self) -> Option<u64> {
+        None
+    }
+
     /// Re-reads the element's properties. `ELEMENT_STALE` when it no longer exists.
     fn refresh<'a>(
         &'a self,

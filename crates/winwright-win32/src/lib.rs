@@ -10,6 +10,27 @@ mod windows_enum;
 pub use control::current_integrity;
 pub use dpi::enable_per_monitor_dpi_awareness;
 
+/// Generates `len` cryptographically random bytes encoded as lowercase hex using the OS CSPRNG.
+pub fn random_token_hex(bytes: usize) -> Result<String, winwright_contracts::WinwrightError> {
+    use windows::Win32::Security::Cryptography::{
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+    };
+    let mut buf = vec![0u8; bytes];
+    // SAFETY: `buf` is a live writable slice of length `bytes` using the system RNG.
+    unsafe { BCryptGenRandom(None, &mut buf, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }
+        .ok()
+        .map_err(|e| winwright_contracts::WinwrightError::Platform {
+            operation: "BCryptGenRandom".into(),
+            hresult: e.code().0,
+        })?;
+    let mut hex = String::with_capacity(bytes * 2);
+    for b in buf {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
 use winwright_contracts::WinwrightResult;
 use winwright_contracts::action::WindowVisualState;
 use winwright_contracts::backend::WindowBackend;

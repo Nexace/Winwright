@@ -457,6 +457,34 @@ mod tests {
         assert_eq!(err.code().as_str(), "INPUT_FAILED");
     }
 
+    #[test]
+    fn mixed_dpi_three_monitor_virtual_desktop_maps_boundaries_and_interior() {
+        // Left 4K @ 150% (-3840,-540..0,1620), primary 1080p @ 100% (0,0..1920,1080),
+        // right 1440p @ 200% (1920,0..4480,1440).
+        let virt = PhysicalRect::new(-3840, -540, 4480, 1620);
+        for p in [
+            pt(-3840, -540),
+            pt(-1920, 540),
+            pt(-1, -1),
+            pt(0, 0),
+            pt(1919, 1079),
+            pt(1920, 0),
+            pt(4479, 1439),
+        ] {
+            let (nx, ny) = normalize(p, virt);
+            assert_eq!(
+                floor_back(nx, i64::from(virt.width())) + i64::from(virt.left),
+                i64::from(p.x),
+                "x mismatch for {p:?}"
+            );
+            assert_eq!(
+                floor_back(ny, i64::from(virt.height())) + i64::from(virt.top),
+                i64::from(p.y),
+                "y mismatch for {p:?}"
+            );
+        }
+    }
+
     // ---- clicks, scroll, drag -----------------------------------------------------------
 
     #[test]

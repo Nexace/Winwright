@@ -1274,6 +1274,13 @@ impl Engine {
         tracing::warn!("emergency stop: all sessions cancelled");
     }
 
+    /// Ends every background process session started through this engine.
+    pub fn stop_all_sessions(&self) {
+        if let Some(processes) = self.processes.as_deref() {
+            processes.stop_all_sessions();
+        }
+    }
+
     /// Re-enables the engine after an emergency stop. User-initiated only; not exposed to models.
     pub fn rearm(&self) {
         self.sessions.rearm();
