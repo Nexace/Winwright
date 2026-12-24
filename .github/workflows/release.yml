@@ -121,7 +121,7 @@ jobs:
             $text = $text.Replace("{VERSION}", $version)
             $text = $text.Replace("{SHA256_X64}", $hashes["x64"].ToUpper())
             $text = $text.Replace("{SHA256_ARM64}", $hashes["arm64"].ToUpper())
-            Set-Content -InputObject $text -Encoding utf8NoBOM -NoNewline "winget/$($_.Name)"
+            Set-Content -LiteralPath "winget/$($_.Name)" -Value $text -Encoding utf8NoBOM -NoNewline
           }
           Compress-Archive -Path winget/* -DestinationPath winget-manifests.zip
 
