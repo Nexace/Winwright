@@ -1364,6 +1364,119 @@ async fn wait_for_element_states() {
 }
 
 #[tokio::test]
+async fn wait_for_window_focused_and_text_substring() {
+    let fake = Fake::new();
+    fake.s()
+        .windows
+        .push(window(DIALOG, "Fixture Dialog", "fixture.exe", false));
+    let engine = Arc::new(engine(&fake));
+    let session = engine.session(&sid(), "test").unwrap();
+
+    // Not focused yet -> timeout reports it is open but not focused.
+    let err = engine
+        .wait_for(
+            &session,
+            wait(serde_json::json!({
+                "state": "window-focused",
+                "window": {"title": "Fixture Dialog"},
+                "timeoutMs": 120
+            })),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("not focused"), "{err}");
+
+    // Focusing it satisfies the wait.
+    let fake_bg = Arc::clone(&fake);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        for w in &mut fake_bg.s().windows {
+            w.foreground = w.hwnd == DIALOG;
+        }
+    });
+    let ok = engine
+        .wait_for(
+            &session,
+            wait(serde_json::json!({
+                "state": "window-focused",
+                "window": {"title": "Fixture Dialog"},
+                "timeoutMs": 1000
+            })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.window.unwrap().hwnd, DIALOG);
+
+    // Substring text wait succeeds even when multiple elements match ("Save").
+    fake.s()
+        .windows
+        .iter_mut()
+        .for_each(|w| w.foreground = w.hwnd == MAIN);
+    let text_ok = engine
+        .wait_for(
+            &session,
+            wait(serde_json::json!({
+                "state": "text",
+                "locator": {"text": "sav", "match": "contains"},
+                "value": "sav",
+                "match": "contains",
+                "timeoutMs": 500
+            })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(text_ok.element.unwrap().name, "Save");
+}
+
+#[tokio::test]
+async fn wait_for_idle_resets_on_events_and_times_out_when_busy() {
+    let (tx, rx) = tokio::sync::watch::channel(0u64);
+    let fake = Fake::new();
+    fake.s().events = Some(rx);
+    let engine = engine(&fake);
+    let session = engine.session(&sid(), "test").unwrap();
+
+    // Events every 30 ms keep resetting a 90 ms quiet window until the 150 ms timeout.
+    let tx_busy = tx.clone();
+    let busy_task = tokio::spawn(async move {
+        for i in 1..=8 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = tx_busy.send(i);
+        }
+    });
+    let err = engine
+        .wait_for(
+            &session,
+            wait(serde_json::json!({
+                "state": "idle",
+                "idleMs": 90,
+                "timeoutMs": 180
+            })),
+        )
+        .await
+        .unwrap_err();
+    busy_task.await.unwrap();
+    assert_eq!(err.code().as_str(), "TIMEOUT");
+
+    // Once quiet, idle succeeds promptly and reports seen events.
+    let ok = engine
+        .wait_for(
+            &session,
+            wait(serde_json::json!({
+                "state": "idle",
+                "window": {"title": "Fixture"},
+                "idleMs": 60,
+                "timeoutMs": 1000
+            })),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.state, winwright_contracts::wait::WaitState::Idle);
+    assert_eq!(ok.window.unwrap().hwnd, MAIN);
+    assert!(ok.elapsed_ms >= 55, "elapsed_ms={}", ok.elapsed_ms);
+}
+
+#[tokio::test]
 async fn wait_is_cancellable_and_validates_input() {
     let fake = Fake::new();
     let engine = Arc::new(engine(&fake));

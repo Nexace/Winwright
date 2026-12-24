@@ -73,6 +73,11 @@ fn unavailable(reason: impl Into<String>) -> WinwrightError {
     }
 }
 
+/// True when Windows.Graphics.Capture reports support on this system.
+pub fn is_supported() -> bool {
+    GraphicsCaptureSession::IsSupported().unwrap_or(false)
+}
+
 pub struct Wgc {
     d3d: ID3D11Device,
     context: ID3D11DeviceContext,

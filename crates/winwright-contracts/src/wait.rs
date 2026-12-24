@@ -28,15 +28,23 @@ pub enum WaitState {
     WindowOpen,
     /// No top-level window matches `window`.
     WindowClosed,
+    /// A top-level window matching `window` is the foreground window.
+    WindowFocused,
+    /// UI Automation produced no structure/property/focus events for `idleMs`.
+    Idle,
 }
 
 impl WaitState {
     pub fn is_window_state(self) -> bool {
-        matches!(self, Self::WindowOpen | Self::WindowClosed)
+        matches!(
+            self,
+            Self::WindowOpen | Self::WindowClosed | Self::WindowFocused
+        )
     }
 }
 
-/// Element waits take `ref` or `locator` (+ `scope`); window waits take `window`.
+/// Element waits take `ref` or `locator` (+ `scope`); window waits take `window`; idle waits
+/// take `idleMs` (and optional `window`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WaitRequest {
@@ -55,12 +63,16 @@ pub struct WaitRequest {
     /// How `value` is compared (default: exact, case-insensitive).
     #[serde(default, rename = "match")]
     pub value_match: MatchMode,
+    /// Quiet period in ms for the `idle` state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_ms: Option<u64>,
     /// Defaults to the configured `defaultTimeoutMs`. Max 10 minutes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
 }
 
 impl WaitRequest {
+    pub const DEFAULT_TIMEOUT_MS: u64 = 10_000;
     pub const MAX_TIMEOUT_MS: u64 = 600_000;
 
     pub fn validate(&self) -> Result<(), String> {
@@ -70,10 +82,35 @@ impl WaitRequest {
         {
             return Err(format!("timeoutMs must be 1..={}", Self::MAX_TIMEOUT_MS));
         }
+        if self.state == WaitState::Idle {
+            let Some(idle) = self.idle_ms else {
+                return Err("idle waits need `idleMs`".into());
+            };
+            if idle == 0 || idle > Self::MAX_TIMEOUT_MS {
+                return Err(format!("idleMs must be 1..={}", Self::MAX_TIMEOUT_MS));
+            }
+            if let Some(timeout) = self.timeout_ms
+                && idle > timeout
+            {
+                return Err(format!(
+                    "idleMs ({idle}) cannot exceed timeoutMs ({timeout})"
+                ));
+            }
+            if self.reference.is_some() || self.locator.is_some() {
+                return Err("idle waits cannot target an element ref or locator".into());
+            }
+            if self.window.as_ref().is_some_and(WindowSelector::is_empty) {
+                return Err("window selector for idle wait cannot be empty".into());
+            }
+            return Ok(());
+        }
+        if self.idle_ms.is_some() {
+            return Err("`idleMs` is only valid with the `idle` state".into());
+        }
         if self.state.is_window_state() {
             return match &self.window {
                 Some(w) if !w.is_empty() => Ok(()),
-                _ => Err("window-open/window-closed waits need `window`".into()),
+                _ => Err("window-open/window-closed/window-focused waits need `window`".into()),
             };
         }
         match (&self.reference, &self.locator) {
@@ -125,5 +162,23 @@ mod tests {
         let w: WaitRequest =
             serde_json::from_str(r#"{"state":"enabled","ref":"e3","timeoutMs":0}"#).unwrap();
         assert!(w.validate().is_err());
+        let w: WaitRequest =
+            serde_json::from_str(r#"{"state":"window-focused","window":{"title":"Notepad"}}"#)
+                .unwrap();
+        assert!(w.validate().is_ok());
+        let w: WaitRequest =
+            serde_json::from_str(r#"{"state":"idle","idleMs":300,"timeoutMs":5000}"#).unwrap();
+        assert!(w.validate().is_ok());
+        let w: WaitRequest =
+            serde_json::from_str(r#"{"state":"idle","idleMs":5000,"timeoutMs":1000}"#).unwrap();
+        assert!(w.validate().is_err(), "idleMs > timeoutMs");
+        let w: WaitRequest = serde_json::from_str(r#"{"state":"idle"}"#).unwrap();
+        assert!(w.validate().is_err(), "idle without idleMs");
+        let w: WaitRequest =
+            serde_json::from_str(r#"{"state":"idle","idleMs":300,"ref":"e1"}"#).unwrap();
+        assert!(w.validate().is_err(), "idle with ref");
+        let w: WaitRequest =
+            serde_json::from_str(r#"{"state":"enabled","ref":"e1","idleMs":100}"#).unwrap();
+        assert!(w.validate().is_err(), "idleMs on non-idle state");
     }
 }

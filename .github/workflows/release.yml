@@ -6,39 +6,145 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   release:
+    # Cross-compiling ARM64 on windows-latest keeps tests on x64 and avoids ARM64 runner
+    # queue delays; the MSVC toolchain on windows-latest ships ARM64 target libraries.
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
       - name: Toolchain (pinned in rust-toolchain.toml)
-        run: rustup show
-      - run: cargo test --workspace --locked
-      - run: cargo build --release --locked -p winwright-cli
+        run: |
+          rustup show
+          rustup target add aarch64-pc-windows-msvc
+      - name: Test (x64)
+        run: cargo test --workspace --locked
+      - name: Build x64 and arm64
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p winwright-cli --target x86_64-pc-windows-msvc
+          cargo build --release --locked -p winwright-cli --target aarch64-pc-windows-msvc
+          New-Item -ItemType Directory -Force stage/x64, stage/arm64 | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/winwright.exe stage/x64/winwright.exe
+          Copy-Item target/aarch64-pc-windows-msvc/release/winwright.exe stage/arm64/winwright.exe
+
+      # Optional SignPath Foundation OSS signing (see docs/SIGNING.md).
+      # Enabled only when repository secrets/vars are configured so unsigned releases keep working.
+      # Signing runs BEFORE hashing/zipping so .sha256 and winget hashes match the signed exes.
+      - name: Check SignPath configuration
+        id: signpath
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+        run: |
+          $ready = [bool](
+            $env:SIGNPATH_API_TOKEN -and
+            $env:SIGNPATH_ORGANIZATION_ID -and
+            $env:SIGNPATH_PROJECT_SLUG -and
+            $env:SIGNPATH_SIGNING_POLICY_SLUG
+          )
+          "enabled=$($ready.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          if ($ready) { Write-Host "SignPath signing enabled." } else { Write-Host "SignPath not configured; continuing unsigned." }
+
+      - name: Upload unsigned x64 binary for signing
+        id: upload-x64
+        if: steps.signpath.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: winwright-unsigned-x64
+          path: stage/x64/winwright.exe
+          retention-days: 1
+
+      - name: Upload unsigned arm64 binary for signing
+        id: upload-arm64
+        if: steps.signpath.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: winwright-unsigned-arm64
+          path: stage/arm64/winwright.exe
+          retention-days: 1
+
+      - name: Sign x64 binary with SignPath
+        if: steps.signpath.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.upload-x64.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: stage/x64
+
+      - name: Sign arm64 binary with SignPath
+        if: steps.signpath.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ steps.upload-arm64.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: stage/arm64
+
       - name: Package
         shell: pwsh
         run: |
-          $name = "winwright-${{ github.ref_name }}-windows-x64"
-          New-Item -ItemType Directory $name | Out-Null
-          Copy-Item target/release/winwright.exe, README.md, SECURITY.md, LICENSE-MIT, LICENSE-APACHE $name
-          Compress-Archive $name "$name.zip"
-          $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
-          "$hash  $name.zip" | Out-File -Encoding ascii "$name.zip.sha256"
-          "NAME=$name" >> $env:GITHUB_ENV
-          "HASH=$hash" >> $env:GITHUB_ENV
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ github.ref_name }}"
+          $version = $tag.TrimStart("v")
+          $hashes = @{}
+          $files = @()
+          foreach ($arch in @("x64", "arm64")) {
+            $name = "winwright-$tag-windows-$arch"
+            New-Item -ItemType Directory $name | Out-Null
+            Copy-Item "stage/$arch/winwright.exe", README.md, SECURITY.md, LICENSE-MIT, LICENSE-APACHE $name
+            Compress-Archive -Path $name -DestinationPath "$name.zip"
+            $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
+            "$hash  $name.zip" | Out-File -Encoding ascii "$name.zip.sha256"
+            $hashes[$arch] = $hash
+            $files += "$name.zip", "$name.zip.sha256"
+          }
+          "HASH_X64=$($hashes['x64'])" >> $env:GITHUB_ENV
+          "HASH_ARM64=$($hashes['arm64'])" >> $env:GITHUB_ENV
+
           # winget manifests for this release (see packaging/README.md).
-          $version = "${{ github.ref_name }}".TrimStart("v")
           New-Item -ItemType Directory winget | Out-Null
           Get-ChildItem packaging/winget/*.yaml | ForEach-Object {
-            (Get-Content $_ -Raw).Replace("{VERSION}", $version).Replace("{SHA256}", $hash.ToUpper()) |
+            (Get-Content $_ -Raw) `
+              .Replace("{VERSION}", $version) `
+              .Replace("{SHA256_X64}", $hashes["x64"].ToUpper()) `
+              .Replace("{SHA256_ARM64}", $hashes["arm64"].ToUpper()) |
               Set-Content -Encoding utf8NoBOM "winget/$($_.Name)"
           }
-          Compress-Archive winget/* winget-manifests.zip
+          Compress-Archive -Path winget/* -DestinationPath winget-manifests.zip
+
       - name: Publish
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $notes = "Download $env:NAME.zip, unzip it and run ``winwright setup``. SHA-256: ``$env:HASH``"
-          gh release create "${{ github.ref_name }}" "$env:NAME.zip" "$env:NAME.zip.sha256" winget-manifests.zip --title "Winwright ${{ github.ref_name }}" --notes $notes --generate-notes
+          $tag = "${{ github.ref_name }}"
+          $x64 = "winwright-$tag-windows-x64"
+          $arm64 = "winwright-$tag-windows-arm64"
+          $notes = @(
+            "Install via PowerShell: ``irm https://raw.githubusercontent.com/Nexace/Winwright/main/scripts/install.ps1 | iex``",
+            "Or download ``$x64.zip`` / ``$arm64.zip``, unzip, and run ``winwright setup``.",
+            "",
+            "SHA-256:",
+            "- ``$x64.zip``: ``$env:HASH_X64``",
+            "- ``$arm64.zip``: ``$env:HASH_ARM64``"
+          ) -join "`n"
+          gh release create $tag `
+            "$x64.zip" "$x64.zip.sha256" `
+            "$arm64.zip" "$arm64.zip.sha256" `
+            winget-manifests.zip `
+            --title "Winwright $tag" `
+            --notes $notes `
+            --generate-notes

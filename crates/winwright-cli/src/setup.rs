@@ -12,7 +12,7 @@ const CODEX_HEADER: &str = "[mcp_servers.winwright]";
 
 /// How an app's JSON config lists MCP servers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Flavor {
+pub(crate) enum Flavor {
     /// `{"mcpServers": {"winwright": {"command": ..., "args": ["mcp"]}}}`
     McpServers,
     /// opencode: `mcp.<name>` (or `mcp.servers.<name>` where the config already nests them).
@@ -185,16 +185,54 @@ fn edit_codex(text: &str, exe: Option<&str>) -> Result<Edit, String> {
     }
 }
 
-enum Format {
+pub(crate) enum Format {
     Json(Flavor),
     Codex,
 }
 
-struct App {
-    name: &'static str,
+pub(crate) struct App {
+    pub name: &'static str,
     /// The config file; the app counts as installed when its folder exists.
-    config: PathBuf,
-    format: Format,
+    pub config: PathBuf,
+    pub format: Format,
+}
+
+/// Returns whether a `winwright` MCP server entry exists in `text` (any executable path).
+pub(crate) fn configured_in(text: &str, format: &Format) -> Result<bool, String> {
+    if text.trim().is_empty() {
+        return Ok(false);
+    }
+    match format {
+        Format::Json(flavor) => {
+            let mut root: Value = serde_json::from_str(text)
+                .map_err(|e| format!("cannot read it safely ({e}); it may hold comments"))?;
+            let root_map = root
+                .as_object_mut()
+                .ok_or("its top level is not a JSON object")?;
+            let key = match flavor {
+                Flavor::McpServers => "mcpServers",
+                Flavor::Opencode => "mcp",
+            };
+            let Some(table) = root_map.get(key).and_then(Value::as_object) else {
+                return Ok(false);
+            };
+            let table = if *flavor == Flavor::Opencode
+                && let Some(nested) = table.get("servers").and_then(Value::as_object)
+            {
+                nested
+            } else {
+                table
+            };
+            Ok(table.contains_key(NAME))
+        }
+        Format::Codex => Ok(codex_block(text).is_some()
+            || (text.contains("winwright") && text.contains("mcp_servers"))),
+    }
+}
+
+/// Checks Claude Code registration when `claude` is on PATH (`None` if not installed).
+pub(crate) fn claude_code_status() -> Option<bool> {
+    claude(&["mcp".into(), "get".into(), NAME.into()]).map(|o| o.status.success())
 }
 
 fn home() -> Option<PathBuf> {
@@ -205,7 +243,7 @@ fn env_dir(name: &str) -> Option<PathBuf> {
     std::env::var_os(name).map(PathBuf::from)
 }
 
-fn apps() -> Vec<App> {
+pub(crate) fn apps() -> Vec<App> {
     let mut apps = Vec::new();
     let mut claude_desktop = Vec::new();
     if let Some(appdata) = env_dir("APPDATA") {

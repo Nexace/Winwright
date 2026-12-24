@@ -2,20 +2,28 @@
 
 ## winget
 
-Every release attaches `winget-manifests.zip`: the three files in [winget](winget) with the
-version and the zip's SHA-256 filled in. Once the repository is public, submit them to
-[microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs) under
-`manifests/n/Nexace/Winwright/<version>/` (by pull request, or `wingetcreate submit <folder>`).
-Check them first with `winget validate <folder>`.
+Every release attaches `winget-manifests.zip`: the three multi-file manifests in
+[winget](winget) (schema 1.6.0) with `{VERSION}`, `{SHA256_X64}`, and `{SHA256_ARM64}` filled in
+for both `x64` and `arm64`.
+
+To submit a new release (for example `1.1.0`) to
+[microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs):
+
+1. Download `winget-manifests.zip` from the GitHub Release and extract its three YAML files into
+   a local folder (e.g. `manifests/n/Nexace/Winwright/1.1.0/`).
+2. Validate the manifests locally on Windows:
+
+   ```powershell
+   winget validate manifests\n\Nexace\Winwright\1.1.0
+   ```
+
+3. Submit via either method:
+   - **wingetcreate**: `wingetcreate submit manifests\n\Nexace\Winwright\1.1.0`
+   - **Manual PR**: fork `microsoft/winget-pkgs`, copy the three files to
+     `manifests/n/Nexace/Winwright/1.1.0/`, commit on a branch, and open a pull request.
 
 ## Code signing
 
-Unsigned downloads make Windows SmartScreen warn "unknown publisher". Signing needs a code-signing
-certificate in the maintainer's name (an OV certificate, or Azure Trusted Signing). With one:
-
-1. Store it as repository secrets (for Trusted Signing: the account, profile and an Entra app).
-2. Add a signing step to `.github/workflows/release.yml` right after the release build, signing
-   `target/release/winwright.exe` (`signtool sign /fd SHA256 /tr <timestamp url> /td SHA256 ...`,
-   or the `azure/trusted-signing-action`).
-
-Reputation builds over time even when signed; a signed build starts out with fewer warnings.
+Unsigned downloads make Windows SmartScreen warn "unknown publisher". The release workflow
+includes a gated [SignPath Foundation](https://signpath.org/) step that runs automatically once
+configured, **before** hashing and zipping. See [../docs/SIGNING.md](../docs/SIGNING.md).

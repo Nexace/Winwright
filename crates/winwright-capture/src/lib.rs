@@ -31,6 +31,18 @@ use winwright_contracts::{WinwrightError, WinwrightResult};
 
 use crate::worker::{Command, Deadline};
 
+/// Returns installed Windows OCR recognizer language tags (joins MTA if needed).
+pub fn ocr_languages() -> Vec<String> {
+    let _apartment = com::ComApartment::ensure();
+    ocr::available_languages()
+}
+
+/// True when Windows.Graphics.Capture reports support on this system (joins MTA if needed).
+pub fn wgc_supported() -> bool {
+    let _apartment = com::ComApartment::ensure();
+    wgc::is_supported()
+}
+
 const QUEUE_DEPTH: usize = 8;
 
 fn unavailable() -> WinwrightError {
