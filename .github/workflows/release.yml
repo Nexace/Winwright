@@ -117,11 +117,11 @@ jobs:
           # winget manifests for this release (see packaging/README.md).
           New-Item -ItemType Directory winget | Out-Null
           Get-ChildItem packaging/winget/*.yaml | ForEach-Object {
-            (Get-Content $_ -Raw) `
-              .Replace("{VERSION}", $version) `
-              .Replace("{SHA256_X64}", $hashes["x64"].ToUpper()) `
-              .Replace("{SHA256_ARM64}", $hashes["arm64"].ToUpper()) |
-              Set-Content -Encoding utf8NoBOM "winget/$($_.Name)"
+            $text = Get-Content $_ -Raw
+            $text = $text.Replace("{VERSION}", $version)
+            $text = $text.Replace("{SHA256_X64}", $hashes["x64"].ToUpper())
+            $text = $text.Replace("{SHA256_ARM64}", $hashes["arm64"].ToUpper())
+            Set-Content -InputObject $text -Encoding utf8NoBOM -NoNewline "winget/$($_.Name)"
           }
           Compress-Archive -Path winget/* -DestinationPath winget-manifests.zip
 
