@@ -1,5 +1,34 @@
 # Winwright State
 
+## Current state (2026-12-31)
+
+**Latest published release:** v1.1.2 (2026-12-24, `023331e`). Workspace version is `1.1.2`.
+The GitHub repo [Nexace/Winwright](https://github.com/Nexace/Winwright) is **public**.
+Nothing has shipped on `main` since v1.1.2. No commits landed after 2026-12-26.
+
+Published since the notes below stopped:
+
+- **v1.0.0** (2026-12-23): `winwright serve` CLI daemon, CLI `ocr`/`hover`/`drag`/`mouse`,
+  clipboard fill for long text, dialog screenshot fallbacks, Chromium/Electron accessibility
+  wake, opt-in mouse-shake stop (`security.mouseJerkStop`), snapshot/diff/capture speedups,
+  security hardening. x64 zip only.
+- **v1.1.0 / v1.1.1**: tags exist; Release workflows failed, so no installable GitHub Release.
+- **v1.1.2** (2026-12-24): first published 1.1.x build. Structured `winwright doctor --json`,
+  flag-style `winwright wait`, ARM64 + x64 zips, `scripts/install.ps1`, multi-arch winget
+  manifests, gated SignPath signing (`docs/SIGNING.md`). Releases remain unsigned.
+
+Current product facts (checked against code, not invented):
+
+- MCP stdio server exposes **31** tools (`mcp_stdio` keeps the surface at most 31).
+- `winwright setup` registers Claude Desktop, Cursor, Windsurf, Antigravity, opencode, and
+  Codex; Claude Code is registered with `claude mcp add` when `claude` is on PATH.
+- Config keys are camelCase (`security.confirmationMode`, `security.mouseJerkStop`).
+- Store/UWP windows report the app process from `Windows.UI.Core.CoreWindow` when present.
+- winget package `Nexace.Winwright` is not in `microsoft/winget-pkgs` yet.
+- `docs/app-compatibility.md` still holds the 2026-09-30 tree notes; action columns are empty.
+
+History below is unchanged from 2026-10-06.
+
 **Updated:** 2026-10-06
 **RELEASED v0.3.6 (2026-10-06, resume here; Phase 27 "better than all of them"):** 27.1 per-app lessons (memory_save app+lesson, returned by app_launch), 27.2 approval dialog beep and a clearer timeout error, 27.3 OCR numbers in marks for windows with fewer than 8 numbered elements (canvas fixture draws a label; live test), 27.4 setup registers Claude Code itself. Unit tests, clippy and live tests (confirm 3/3, canvas 3/3) pass. Next: the user restarts their AI apps and tries a Store install by hand.
 **v0.3.5 (2026-10-06, released and installed):** lazy start (ROADMAP 26.16): no tray icon or hotkey until an app's first tool call.

@@ -1,7 +1,13 @@
 # App Compatibility Matrix
 
 Observed on Windows 11 (build 26300), 125% scale, release build, 2026-09-30.
-"Tree" = semantic snapshot quality. Action columns fill in from Phase 3.
+"Tree" = semantic snapshot quality.
+
+**Note (2026-12-31):** this matrix predates v1.0.0 and the current release (v1.1.2). The
+action columns (Locators, Click, Fill, Scroll, Text, Dialogs, Menus, Fallback needed) were
+never filled in. Existing automated tests cover the Win32 fixture (`live_fixture`) and the
+custom canvas (`live_canvas`); they do not record per-app results for Notepad, Settings,
+File Explorer, or OpenCode, so those cells stay `—` until a new observation pass.
 
 | App | Framework | Tree | Locators | Click | Fill | Scroll | Text | Dialogs | Menus | Fallback needed | Notes |
 |---|---|---|---|---|---|---|---|---|---|---|---|
@@ -12,6 +18,8 @@ Observed on Windows 11 (build 26300), 125% scale, release build, 2026-09-30.
 
 ## Known platform quirks
 
-- UWP/XAML apps hosted by `ApplicationFrameHost.exe` report the host as the window's process.
-  Resolve the real app process from the `Windows.UI.Core.CoreWindow` child (planned).
+- UWP/XAML apps hosted by `ApplicationFrameHost.exe` draw inside a frame owned by that host.
+  Winwright reports the real app process from the `Windows.UI.Core.CoreWindow` child when the
+  frame holds one. A minimized Store app can still report `ApplicationFrameHost.exe`, because
+  the frame then holds no app process.
 - Win11 Notepad restores previous-session tabs on launch; tests must not assume an empty document.

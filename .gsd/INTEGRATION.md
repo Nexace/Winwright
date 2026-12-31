@@ -1,14 +1,14 @@
 # Winwright and the app's other tools: who does what
 
-Winwright runs inside the user's AI apps (Claude Code, Codex, opencode, Antigravity) as
-`winwright mcp`. Every capability has exactly one owner. When two tools could do a job, the
-routing rule below picks one.
+Winwright runs inside the user's AI apps (Claude Code, Claude Desktop, Codex, Cursor,
+Windsurf, opencode, Antigravity) as `winwright mcp`. Every capability has exactly one owner.
+When two tools could do a job, the routing rule below picks one.
 
 ## Roles
 
 | Piece | Owns | Never does |
 |---|---|---|
-| **The app** (Claude Code, Codex, opencode, Antigravity) | The conversation, the model, planning, reading screenshots, its own file and terminal tools for the project it works in. | Approving a Winwright confirmation. |
+| **The app** (Claude Code, Claude Desktop, Codex, Cursor, Windsurf, opencode, Antigravity) | The conversation, the model, planning, reading screenshots, its own file and terminal tools for the project it works in. | Approving a Winwright confirmation. |
 | **Winwright** (`winwright mcp`) | Native Windows apps and the OS shell: windows, UI Automation read/click/type, OS dialogs (file pickers, Save As, permission prompts), the browser's *own chrome* (tabs strip, address bar, downloads bar), desktop screenshots, overlays, app launch, file ops, shell exec, task memory. **The safety authority for desktop changes**: native Allow/Deny dialog, default-deny policy, Ctrl+Alt+Esc stop, audit log. | Web page content (DOM), language models, voice. |
 | **Browser tools** (Playwright MCP, Claude in Chrome) | Web page content: DOM, click, type, navigate, forms, tests. | Native windows and OS dialogs. |
 
@@ -36,9 +36,10 @@ native confirmation until a new process or the tray's Re-enable. The taint is la
 so deleting the file does not undo it. Recalling a report that is not known to be clean also
 latches it when tracked. Reads stay free.
 
-Today no app creates the file. The JARVIS bridge did, and it is deleted, so the rule is off. Plan:
-ROADMAP Phase 19, an opt-in Claude Code PreToolUse hook that creates the file before web, sub-agent
-and other MCP tools run.
+Today no bundled app creates the file. The JARVIS bridge did, and it is deleted, so the rule is
+off unless a client opts in with `--taint-file`. ROADMAP Phase 19 (an opt-in Claude Code
+PreToolUse hook) was dropped by the user on 2026-10-05; `--taint-file` stays for any client
+that wants it.
 
 ## Lifetime
 
