@@ -46,12 +46,14 @@ winget install Nexace.Winwright
 
 **Manual download:**
 
-1. Download `winwright-<version>-windows-x64.zip` (or `winwright-<version>-windows-arm64.zip`) from
-   [Releases](https://github.com/Nexace/winwright/releases) and unzip it.
+1. Download `winwright-v<version>-windows-x64.zip` (or `winwright-v<version>-windows-arm64.zip`) from
+   [Releases](https://github.com/Nexace/winwright/releases) and unzip it. The latest published
+   release is **v1.1.2**.
 2. Run `winwright setup` in that folder (in Terminal: `.\winwright setup`). It copies itself to
    `%LOCALAPPDATA%\Programs\Winwright` and registers itself in every AI app it finds (Claude
    Desktop, Cursor, Windsurf, Antigravity, opencode, Codex), backing up each config first. For
-   Claude Code it prints the one command to run. `--dry-run` shows what it would change.
+   Claude Code it runs `claude mcp add` when `claude` is on `PATH`, and otherwise prints that
+   command. `--dry-run` shows what it would change.
 3. Restart your AI apps, then run `winwright doctor` once to check this PC.
 
 Windows may warn that the download is from an unknown publisher (the exe is not code-signed
@@ -59,6 +61,8 @@ yet): choose *More info*, then *Run anyway*. Each release lists the zip's SHA-25
 check it (`Get-FileHash winwright-*.zip`).
 
 To uninstall: `winwright setup --remove`, then delete `%LOCALAPPDATA%\Programs\Winwright`.
+If you used the PowerShell installer, also delete `%LOCALAPPDATA%\Winwright\bin` and remove
+that folder from your user `PATH`.
 
 ## Use it
 
@@ -172,7 +176,11 @@ each report is also copied to Notion. `WINWRIGHT_MEMORY=0` turns memory off.
 with `winwright mcp --taint-file <path>` (it creates the file then); from that point every
 desktop change needs your yes. Apps that do not do this get the normal rules.
 
-## What's new in 1.1.0
+## What's new in 1.1.2
+
+**v1.1.2** (2026-12-24) is the latest published release. Tags `v1.1.0` and `v1.1.1` exist, but
+those Release workflows failed before publishing installable zips. v1.1.2 ships the 1.1.0
+feature set below, plus the release-workflow fixes that let packaging finish.
 
 - **Structured `winwright doctor`.** Checks OS version/build, DPI awareness, UI Automation
   initialization and desktop root element, WGC support, installed OCR language packs,
@@ -186,6 +194,8 @@ desktop change needs your yes. Apps that do not do this get the normal rules.
 - **Windows ARM64 releases, PowerShell installer & winget.** Releases build both `windows-x64`
   and `windows-arm64` archives with per-arch SHA-256 checksums and multi-arch winget manifests.
   Adds `scripts/install.ps1` and gated SignPath Foundation OSS signing (`docs/SIGNING.md`).
+  Winwright is not in `microsoft/winget-pkgs` yet, so `winget install Nexace.Winwright` does
+  not work until that package is accepted.
 
 ## What's new in 1.0.0
 
@@ -209,7 +219,7 @@ desktop change needs your yes. Apps that do not do this get the normal rules.
 - **Chromium and Electron apps.** When a Chromium/Electron window (Edge, VS Code, Discord,
   Slack) exposes no page content, Winwright asks it to turn its accessibility tree on without
   bringing it to the front, including while it is in the background.
-- **Mouse-shake emergency stop (opt-in).** With `security.mouse_jerk_stop: true` in
+- **Mouse-shake emergency stop (opt-in).** With `security.mouseJerkStop: true` in
   `%APPDATA%\winwright\config.json`, shaking the mouse quickly side to side (4 swings of at
   least 250 px within 1.2 s) triggers the same emergency stop as Ctrl+Alt+Esc.
 - **Faster, quieter snapshots and diffs.** Snapshots read a slim property set, `diff: true`

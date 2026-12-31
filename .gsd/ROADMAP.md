@@ -1,5 +1,18 @@
 # Winwright Roadmap
 
+## Current state (2026-12-31)
+
+The phase tables below are the 2026-10 plan and its completion notes. They are history.
+Current shipped state is **v1.1.2** (published 2026-12-24). The repo is public. Later work
+that landed after this roadmap was last edited:
+
+- v1.0.0 added a loopback CLI daemon, `winwright serve` (`127.0.0.1`, token in
+  `%LOCALAPPDATA%\winwright\daemon.json`). That is separate from Phase 1b, which dropped a
+  named-pipe MCP serve because AI apps start `winwright mcp` themselves.
+- v1.1.2 published structured `doctor --json`, flag-style `wait`, ARM64 releases, the
+  PowerShell installer, and multi-arch winget manifests. winget submission is still pending.
+- Phase 24 leftover "make the repo public" is done. Code signing is still optional and gated.
+
 Source of truth for requirements: [SPEC.md](SPEC.md) (§57 phase plan, §63 implementation rules).
 Each phase keeps the workspace building, adds tests before behavior, and lands as atomic commits.
 

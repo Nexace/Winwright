@@ -1,6 +1,12 @@
 # WINWRIGHT — Windows Semantic Automation Runtime
 ## Complete Build Specification for Claude Code
 
+> **Note (2026-12-31):** this file is the original build specification. It is not a description
+> of the current product. Several items here were later dropped or reworked (own assistant,
+> Playwright bridge, Tauri shell, loopback HTTP MCP, recorder/codegen as a full phase). The
+> current release is **v1.1.2**. See [README.md](../README.md), [STATE.md](STATE.md), and
+> [ROADMAP.md](ROADMAP.md) for what shipped.
+
 **Working name:** Winwright  
 **Target OS:** Windows 11 first, Windows 10 only if compatibility is easy  
 **Primary language/runtime:** Rust (stable, edition 2024) + Tokio + windows-rs  
